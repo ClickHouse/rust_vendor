@@ -1,0 +1,118 @@
+[package]
+name = "vortex-fastlanes"
+authors = { workspace = true }
+categories = { workspace = true }
+description = "Vortex fastlanes arrays"
+edition = { workspace = true }
+include = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+fastlanes = { workspace = true }
+fearless_simd = { workspace = true }
+itertools = { workspace = true }
+num-traits = { workspace = true }
+prost = { workspace = true }
+rand = { workspace = true, optional = true }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-compute = { workspace = true }
+vortex-error = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+hegeltest = { workspace = true }
+itertools = { workspace = true }
+mimalloc = { workspace = true }
+rand = { workspace = true }
+rstest = { workspace = true }
+vortex-alp = { path = "../alp" }
+vortex-array = { workspace = true, features = ["_test-harness"] }
+vortex-bench-support = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-fastlanes = { path = ".", features = ["_test-harness"] }
+vortex-sparse = { workspace = true }
+
+[features]
+_test-harness = ["dep:rand"]
+
+[[bench]]
+name = "bitpacking_take"
+harness = false
+
+[[bench]]
+name = "bitpacking_list_contains"
+harness = false
+
+[[bench]]
+name = "chunked_fsl_take"
+harness = false
+
+[[bench]]
+name = "bitpacking_filter"
+harness = false
+
+[[bench]]
+name = "bitpack_blocked_decompress"
+harness = false
+
+[[bench]]
+name = "canonicalize_bench"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "compute_between"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "bitpack_compare"
+harness = false
+
+[[bench]]
+name = "bitpack_compare_sweep"
+harness = false
+
+[[bench]]
+name = "bitpack_blocked"
+harness = false
+
+[[bench]]
+name = "cast_bitpacked"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "for_encode"
+harness = false
+
+[[bench]]
+name = "delta_decode"
+harness = false
+
+[[bench]]
+name = "for_decode"
+harness = false
+
+[[bench]]
+name = "patched_search"
+harness = false
+
+[[bench]]
+name = "rle_decode"
+harness = false

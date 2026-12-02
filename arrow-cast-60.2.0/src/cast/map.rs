@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use crate::cast::*;
+
+/// Helper function that takes a map container and casts the inner datatype.
+pub(crate) fn cast_map_values(
+    from: &MapArray,
+    to_data_type: &DataType,
+    cast_options: &CastOptions,
+    to_ordered: bool,
+) -> Result<ArrayRef, ArrowError> {
+    let DataType::Map(entries_field, _) = to_data_type else {
+        unreachable!("cast_with_options only calls cast_map_values for Map target types");
+    };
+
+    let key_field = key_field(entries_field).ok_or(ArrowError::CastError(
+        "map is missing key field".to_string(),
+    ))?;
+    let value_field = value_field(entries_field).ok_or(ArrowError::CastError(
+        "map is missing value field".to_string(),
+    ))?;
+
+    let offsets = from.offsets();
+    let first = offsets.first();
+    // Only the entries that the offsets refer to, which excludes entries outside a slice
+    let entries = from
+        .entries()
+        .slice(first.as_usize(), (offsets.last() - first).as_usize());
+    let key_array = cast_with_options(entries.column(0), key_field.data_type(), cast_options)?;
+    let value_array = cast_with_options(entries.column(1), value_field.data_type(), cast_options)?;
+
+    Ok(Arc::new(MapArray::try_new(
+        entries_field.clone(),
+        offsets.clone().subtract(first),
+        StructArray::try_new(
+            Fields::from(vec![key_field, value_field]),
+            vec![key_array, value_array],
+            entries.nulls().cloned(),
+        )?,
+        from.nulls().cloned(),
+        to_ordered,
+    )?))
+}
+
+/// Gets the key field from the entries of a map.  For all other types returns None.
+pub(crate) fn key_field(entries_field: &FieldRef) -> Option<FieldRef> {
+    if let DataType::Struct(fields) = entries_field.data_type() {
+        fields.first().cloned()
+    } else {
+        None
+    }
+}
+
+/// Gets the value field from the entries of a map.  For all other types returns None.
+pub(crate) fn value_field(entries_field: &FieldRef) -> Option<FieldRef> {
+    if let DataType::Struct(fields) = entries_field.data_type() {
+        fields.get(1).cloned()
+    } else {
+        None
+    }
+}

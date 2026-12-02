@@ -1,0 +1,130 @@
+[package]
+name = "vortex"
+authors = { workspace = true }
+categories = { workspace = true }
+description = "Vortex file format with all builtin codecs and a sampling compressor."
+edition = { workspace = true }
+include = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vortex-alp = { workspace = true }
+vortex-array = { workspace = true }
+vortex-arrow = { workspace = true }
+vortex-btrblocks = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-bytebool = { workspace = true }
+vortex-cloud = { workspace = true, optional = true }
+vortex-datetime-parts = { workspace = true }
+vortex-decimal-byte-parts = { workspace = true }
+vortex-edition = { workspace = true }
+vortex-elias-fano = { workspace = true }
+vortex-error = { workspace = true }
+vortex-expr = { workspace = true }
+vortex-fastlanes = { workspace = true }
+vortex-file = { workspace = true, optional = true }
+vortex-fsst = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-io = { workspace = true }
+vortex-ipc = { workspace = true }
+vortex-layout = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-metrics = { workspace = true }
+vortex-parquet-variant = { workspace = true, optional = true }
+vortex-pco = { workspace = true }
+vortex-scan = { workspace = true }
+vortex-sequence = { workspace = true }
+vortex-session = { workspace = true }
+vortex-sparse = { workspace = true }
+vortex-utils = { workspace = true }
+vortex-uuid = { workspace = true }
+vortex-zigzag = { workspace = true }
+vortex-zstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+divan = { workspace = true }
+fastlanes = { workspace = true }
+mimalloc = { workspace = true }
+parquet = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+vortex = { path = ".", features = ["tokio"] }
+vortex-array = { workspace = true, features = ["_test-harness"] }
+
+[features]
+default = ["files", "parquet-variant", "wasm-bindgen", "zstd"]
+files = ["dep:vortex-file"]
+memmap2 = ["vortex-buffer/memmap2"]
+object_store = ["vortex-file?/object_store", "vortex-io/object_store"]
+# The URL -> ObjectStore registry, plus the cloud backends it resolves URLs to.
+object_store_registry = ["object_store", "vortex-cloud/registry"]
+# The Hugging Face Hub (`hf://`) in the object store registry. Served over HTTP, so unlike
+# `opendal` it pulls in no cloud SDK.
+hf = ["object_store_registry", "vortex-cloud/hf"]
+# OpenDAL-backed schemes (`cos://`, `oss://`) in the object store registry.
+opendal = ["object_store_registry", "vortex-cloud/opendal"]
+tokio = [
+    "vortex-error/tokio",
+    "vortex-file?/tokio",
+    "vortex-io/tokio",
+    "vortex-layout/tokio",
+]
+zstd = ["dep:vortex-zstd", "vortex-file?/zstd"]
+# Parquet Variant encoding. Its arrow and parquet-variant dependencies need wasm-bindgen on
+# wasm32-unknown-unknown.
+parquet-variant = ["dep:vortex-parquet-variant"]
+tensor = ["vortex-file?/tensor"]
+wasm-bindgen = [
+    "vortex-file?/wasm-bindgen",
+    "vortex-io/wasm-bindgen",
+    "vortex-layout/wasm-bindgen",
+]
+pretty = ["vortex-array/table-display"]
+serde = ["vortex-array/serde", "vortex-buffer/serde", "vortex-mask/serde"]
+# Exposes experimental row-function APIs without compatibility guarantees.
+unstable_row_fns = ["vortex-array/unstable_row_fns"]
+
+[[bench]]
+name = "single_encoding_throughput"
+harness = false
+test = false
+
+[[bench]]
+name = "common_encoding_tree_throughput"
+harness = false
+test = false
+
+[[bench]]
+name = "take_union"
+harness = false
+test = false
+
+[[bench]]
+name = "pipeline"
+harness = false
+
+[[bench]]
+name = "write_compression"
+harness = false
+test = false
+
+[[bench]]
+name = "filter_chunked"
+harness = false

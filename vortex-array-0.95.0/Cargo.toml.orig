@@ -1,0 +1,335 @@
+[package]
+name = "vortex-array"
+authors = { workspace = true }
+categories = { workspace = true }
+description = "Vortex in memory columnar data format"
+edition = { workspace = true }
+include = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+
+version = { workspace = true }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[package.metadata.cargo-shear]
+# Referenced only by the generated Protocol Buffers bindings.
+ignored = ["prost-types"]
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+arc-swap = { workspace = true }
+arcref = { workspace = true }
+arrow-buffer = { workspace = true }
+bytes = { workspace = true }
+cfg-if = { workspace = true }
+enum-iterator = { workspace = true }
+fearless_simd = { workspace = true }
+fearless_simd_macros = { workspace = true }
+flatbuffers = { workspace = true }
+futures = { workspace = true, features = ["alloc", "async-await", "std"] }
+goldenfile = { workspace = true, optional = true }
+half = { workspace = true, features = ["num-traits"] }
+humansize = { workspace = true }
+inventory = { workspace = true }
+itertools = { workspace = true }
+jiff = { workspace = true }
+num-traits = { workspace = true }
+num_enum = { workspace = true }
+parking_lot = { workspace = true }
+paste = { workspace = true }
+pin-project-lite = { workspace = true }
+primitive-types = { workspace = true, optional = true, features = [
+    "arbitrary",
+] }
+prost = { workspace = true }
+prost-types = { workspace = true }
+rand = { workspace = true }
+rstest = { workspace = true, optional = true }
+rstest_reuse = { workspace = true, optional = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true, optional = true, features = ["derive", "rc"] }
+simdutf8 = { workspace = true }
+smallvec = { workspace = true }
+static_assertions = { workspace = true }
+tabled = { workspace = true, optional = true, default-features = false, features = [
+    "std",
+] }
+tracing = { workspace = true }
+vortex-array-macros = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-compute = { workspace = true }
+vortex-error = { workspace = true, features = ["flatbuffers"] }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
+vortex-utils = { workspace = true, features = ["dyn-traits"] }
+
+[features]
+arbitrary = ["dep:arbitrary", "dep:primitive-types"]
+canonical_counter = []
+table-display = ["dep:tabled"]
+_test-harness = ["dep:goldenfile", "dep:rstest", "dep:rstest_reuse"]
+serde = ["dep:serde", "vortex-buffer/serde", "vortex-mask/serde"]
+# Exposes experimental row-function APIs without compatibility guarantees.
+unstable_row_fns = []
+
+[dev-dependencies]
+allocator-api2 = { workspace = true }
+divan = { workspace = true }
+futures = { workspace = true, features = ["executor"] }
+insta = { workspace = true }
+mimalloc = { workspace = true }
+rand_distr = { workspace = true }
+rstest = { workspace = true }
+serde_json = { workspace = true }
+serde_test = { workspace = true }
+test-with = { workspace = true }
+vortex-array = { path = ".", features = [
+    "_test-harness",
+    "table-display",
+    "unstable_row_fns",
+] }
+vortex-bench-support = { workspace = true }
+# Path-only to avoid a publish cycle with vortex-functions -> vortex-array.
+vortex-functions = { path = "../vortex-functions" }
+
+[[bench]]
+name = "aggregate_max"
+harness = false
+
+[[bench]]
+name = "aggregate_sum"
+harness = false
+
+[[bench]]
+name = "aggregate_grouped"
+harness = false
+
+[[bench]]
+name = "cast_primitive"
+harness = false
+
+[[bench]]
+name = "cast_decimal"
+harness = false
+
+[[bench]]
+name = "copy_to_canonical_width"
+harness = false
+
+[[bench]]
+name = "search_sorted"
+harness = false
+
+[[bench]]
+name = "scalar_subtract"
+harness = false
+
+[[bench]]
+name = "compare"
+harness = false
+
+[[bench]]
+name = "compare_sorted"
+harness = false
+
+[[bench]]
+name = "binary_ops"
+harness = false
+
+[[bench]]
+name = "row_fn_bool_retry"
+harness = false
+
+[[bench]]
+name = "row_fn_output"
+harness = false
+
+[[bench]]
+name = "row_fn_utf8_input"
+harness = false
+
+[[bench]]
+name = "kleene_bool"
+harness = false
+
+[[bench]]
+name = "interleave"
+harness = false
+
+[[bench]]
+name = "take_patches"
+harness = false
+
+[[bench]]
+name = "chunk_array_builder"
+harness = false
+
+[[bench]]
+name = "chunked_fsl_canonicalize"
+harness = false
+
+[[bench]]
+name = "chunked_nested_canonicalize"
+harness = false
+
+[[bench]]
+name = "scalar_at_struct"
+harness = false
+
+[[bench]]
+name = "scalar_construction"
+harness = false
+
+[[bench]]
+name = "patches_lookup"
+harness = false
+
+[[bench]]
+name = "varbinview_compact"
+harness = false
+
+[[bench]]
+name = "chunked_dict_builder"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "dict_compress"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "dict_compare"
+harness = false
+required-features = ["_test-harness"]
+
+[[bench]]
+name = "dict_mask"
+harness = false
+
+[[bench]]
+name = "validity_is_valid"
+harness = false
+
+[[bench]]
+name = "scalar_fn_probe"
+harness = false
+
+[[bench]]
+name = "dict_unreferenced_mask"
+harness = false
+
+[[bench]]
+name = "varbinview_try_new"
+harness = false
+
+[[bench]]
+name = "varbinview_fill_null"
+harness = false
+
+[[bench]]
+name = "take_primitive"
+harness = false
+
+[[bench]]
+name = "take_chunked"
+harness = false
+
+[[bench]]
+name = "piecewise_sequence_take_primitive"
+harness = false
+
+[[bench]]
+name = "take_struct"
+harness = false
+
+[[bench]]
+name = "take_fsl"
+harness = false
+
+[[bench]]
+name = "take_varbin"
+harness = false
+
+[[bench]]
+name = "take_filter"
+harness = false
+
+[[bench]]
+name = "filter_bool"
+harness = false
+
+[[bench]]
+name = "filter_fixed_width"
+harness = false
+
+[[bench]]
+name = "filter_fsl"
+harness = false
+
+[[bench]]
+name = "filter_list"
+harness = false
+
+[[bench]]
+name = "listview_rebuild"
+harness = false
+
+[[bench]]
+name = "listview_builder_extend"
+harness = false
+
+[[bench]]
+name = "slice_dict_primitive"
+harness = false
+
+[[bench]]
+name = "probe"
+harness = false
+
+[[bench]]
+name = "widen"
+harness = false
+
+[[bench]]
+name = "widen_decimal"
+harness = false
+
+[[bench]]
+name = "run_end_null_count"
+harness = false
+
+[[bench]]
+name = "primitive_majority_candidate"
+harness = false
+
+[[bench]]
+name = "run_end_compress"
+harness = false
+
+[[bench]]
+name = "run_end_decode"
+harness = false
+
+[[bench]]
+name = "run_end_take"
+harness = false
+
+[[bench]]
+name = "run_end_filter"
+harness = false
+
+[[bench]]
+name = "run_end_sum"
+harness = false
+
+[[bench]]
+name = "run_end_decode_primitive"
+harness = false
