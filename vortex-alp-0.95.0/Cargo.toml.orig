@@ -1,0 +1,55 @@
+[package]
+name = "vortex-alp"
+authors = { workspace = true }
+categories = { workspace = true }
+description = "Vortex ALP array"
+edition = { workspace = true }
+include = { workspace = true }
+keywords = { workspace = true }
+license = { workspace = true }
+readme = { workspace = true }
+repository = { workspace = true }
+rust-version = { workspace = true }
+version = { workspace = true }
+
+[lints]
+workspace = true
+
+[dependencies]
+alp = { workspace = true }
+fearless_simd = { workspace = true }
+fearless_simd_macros = { workspace = true }
+itertools = { workspace = true }
+num-traits = { workspace = true }
+prost = { workspace = true }
+vortex-array = { workspace = true }
+vortex-buffer = { workspace = true }
+vortex-error = { workspace = true }
+vortex-fastlanes = { workspace = true }
+vortex-functions = { workspace = true }
+vortex-mask = { workspace = true }
+vortex-session = { workspace = true }
+
+[dev-dependencies]
+divan = { workspace = true }
+hegeltest = { workspace = true }
+mimalloc = { workspace = true }
+rand = { workspace = true }
+rstest = { workspace = true }
+vortex-array = { workspace = true, features = ["_test-harness"] }
+
+[[bench]]
+name = "alp_compress"
+harness = false
+
+[[bench]]
+name = "alp_rd_take_chunked"
+harness = false
+
+[[bench]]
+name = "alp_slice_take"
+harness = false
+
+[[bench]]
+name = "alp_fsl_take"
+harness = false
