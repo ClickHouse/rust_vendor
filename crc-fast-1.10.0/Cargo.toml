@@ -73,7 +73,6 @@ vpclmulqdq = []
 
 [lib]
 name = "crc_fast"
-crate-type = ["lib"]
 path = "src/lib.rs"
 bench = true
 
@@ -137,26 +136,14 @@ features = [
 optional = true
 default-features = false
 
-[dev-dependencies.cbindgen]
-version = "0.29"
-
-[dev-dependencies.crc]
-version = "3.4"
-
-[dev-dependencies.criterion]
-version = "0.7"
-
-[dev-dependencies.proptest]
-version = "1.9"
-
-[dev-dependencies.rand]
-version = "0.9"
-
-[dev-dependencies.regex]
-version = "1.12"
-
-[dev-dependencies.wasm-bindgen-test]
-version = "0.3"
+[dev-dependencies]
+cbindgen = "0.29"
+crc = "3.4"
+criterion = "0.7"
+proptest = "1.9"
+rand = "0.9"
+regex = "1.12"
+wasm-bindgen-test = "0.3"
 
 [target.'cfg(target_arch = "aarch64")'.dependencies.spin]
 version = "0.10.0"

@@ -52,7 +52,11 @@ strip = true
 
 [lib]
 name = "crc_fast"
-crate-type = ["lib"]
+crate-type = [
+    "lib",
+    "cdylib",
+    "staticlib",
+]
 path = "src/lib.rs"
 bench = true
 
