@@ -1034,116 +1034,9 @@ fn test_poison_tracking() {
     assert!(poison.guard().is_ok());
 }
 
-#[cfg(all(feature = "std", feature = "experimental"))]
-#[test]
-#[allow(deprecated)] // Also covers the deprecated `init_using_dict`.
-fn test_cloning_decompression_context_never_shares_what_it_owns() {
-    use crate::{
-        CCtx, DCtx, DDict, DParameter, InBuffer, OutBuffer, ResetDirective,
-    };
-
-    let dict = &LONG_CONTENT.as_bytes()[..1000];
-    let ddict = DDict::create(dict);
-    let mut compressed =
-        Vec::with_capacity(crate::compress_bound(INPUT.len()));
-    CCtx::create()
-        .compress_using_dict(&mut compressed, INPUT, dict, 3)
-        .unwrap();
-
-    // The copy would free these along with the original.
-    let mut dctx = DCtx::create();
-    dctx.load_dictionary(dict).unwrap();
-    assert!(dctx.try_clone().is_err());
-    dctx.ref_prefix(dict).unwrap();
-    assert!(dctx.try_clone().is_err());
-    dctx.init_using_dict(dict).unwrap();
-    assert!(dctx.try_clone().is_err());
-    dctx.disable_dictionary().unwrap();
-    assert!(dctx.try_clone().is_ok());
-
-    // zstd keeps the table of dictionaries even after the parameter is reset.
-    let mut dctx = DCtx::create();
-    dctx.set_parameter(DParameter::RefMultipleDDicts(true))
-        .unwrap();
-    dctx.ref_ddict(&ddict).unwrap();
-    assert!(dctx.try_clone().is_err());
-    dctx.reset(ResetDirective::SessionAndParameters).unwrap();
-    assert!(dctx.try_clone().is_err());
-
-    // A referenced dictionary belongs to neither context.
-    let mut dctx = DCtx::create();
-    dctx.ref_ddict(&ddict).unwrap();
-    // Part of a header leaves the original in the middle of a frame.
-    dctx.decompress_stream(
-        &mut OutBuffer::around(&mut [0; 8][..]),
-        &mut InBuffer::around(&compressed[..3]),
-    )
-    .unwrap();
-    let mut cloned = dctx.try_clone().unwrap();
-    drop(dctx);
-
-    let mut decoded = Vec::with_capacity(INPUT.len());
-    let mut output = OutBuffer::around(&mut decoded);
-    let hint = cloned
-        .decompress_stream(&mut output, &mut InBuffer::around(&compressed))
-        .unwrap();
-    assert_eq!(hint, 0);
-    assert_eq!(decoded, INPUT);
-
-    // Once the streaming buffers exist, data has been decompressed.
-    let mut dctx = DCtx::create();
-    dctx.ref_ddict(&ddict).unwrap();
-    dctx.decompress_stream(
-        &mut OutBuffer::around(&mut [0; 8][..]),
-        &mut InBuffer::around(&compressed),
-    )
-    .unwrap();
-    assert!(dctx.try_clone().is_err());
-}
-
-#[cfg(all(feature = "std", feature = "experimental"))]
-#[test]
-fn test_cloning_decompression_context_keeps_streaming_parameters() {
-    use crate::{DCtx, DParameter, InBuffer, OutBuffer};
-
-    // A frame announcing a 128 MiB window, followed by a raw block of 1 byte.
-    let frame = b"\x28\xb5\x2f\xfd\x00\x88\x08\x00\x00\x78";
-    let mut output = [0; 16];
-
-    // The window limit must survive the copy.
-    let mut dctx = DCtx::create();
-    dctx.set_parameter(DParameter::WindowLogMax(20)).unwrap();
-    let mut cloned = dctx.try_clone().unwrap();
-    assert_eq!(
-        cloned
-            .decompress_stream(
-                &mut OutBuffer::around(&mut output[..]),
-                &mut InBuffer::around(frame),
-            )
-            .map_err(zstd_safe::get_error_name),
-        Err("Frame requires too much memory for decoding")
-    );
-    assert!(cloned.sizeof() < 1 << 20);
-
-    // So must the output buffer mode: no window buffer is allocated when
-    // the caller's output buffer is used as the window.
-    let mut dctx = DCtx::create();
-    dctx.set_parameter(DParameter::StableOutBuffer(true))
-        .unwrap();
-    let mut cloned = dctx.try_clone().unwrap();
-    cloned
-        .decompress_stream(
-            &mut OutBuffer::around(&mut output[..]),
-            &mut InBuffer::around(frame),
-        )
-        .unwrap();
-    assert_eq!(output[0], b'x');
-    assert!(cloned.sizeof() < 1 << 20);
-}
-
 #[cfg(all(feature = "std", feature = "experimental", feature = "zstdmt"))]
 #[test]
-fn test_multithreaded_context_refuses_copy_and_block_apis() {
+fn test_multithreaded_context_refuses_block_apis() {
     use crate::{CCtx, CParameter, InBuffer, OutBuffer, ResetDirective};
 
     let mut output = [0; 1024];
@@ -1160,14 +1053,12 @@ fn test_multithreaded_context_refuses_copy_and_block_apis() {
     cctx.set_parameter(CParameter::CompressionLevel(19))
         .unwrap();
     start_frame(&mut cctx);
-    assert!(cctx.try_clone(Some(1000)).is_ok());
     cctx.reset(ResetDirective::SessionAndParameters).unwrap();
 
     // The workers' parameters now describe tables of other sizes, but the
     // context's own stage and workspace are still those of the first frame.
     cctx.set_parameter(CParameter::NbWorkers(1)).unwrap();
     start_frame(&mut cctx);
-    assert!(cctx.try_clone(Some(1000)).is_err());
     let block = std::vec![0u8; cctx.get_block_size()];
     let mut compressed = Vec::with_capacity(block.len());
     assert!(unsafe { cctx.compress_block(&mut compressed, &block) }.is_err());
@@ -1176,17 +1067,7 @@ fn test_multithreaded_context_refuses_copy_and_block_apis() {
     // (Abandoning the frame waits for its workers.)
     cctx.wait_for_workers().unwrap();
     cctx.reset(ResetDirective::SessionAndParameters).unwrap();
-    assert!(cctx.try_clone(Some(1000)).is_err());
-
-    // The other way round, the copy reads past the source's workspace.
-    let mut cctx = CCtx::create();
-    start_frame(&mut cctx);
-    cctx.reset(ResetDirective::SessionAndParameters).unwrap();
-    cctx.set_parameter(CParameter::CompressionLevel(19))
-        .unwrap();
-    cctx.set_parameter(CParameter::NbWorkers(1)).unwrap();
-    start_frame(&mut cctx);
-    assert!(cctx.try_clone(None).is_err());
+    assert!(unsafe { cctx.compress_block(&mut compressed, &block) }.is_err());
 }
 
 /// Compressible data, `len` bytes, different for each seed.
@@ -1466,8 +1347,18 @@ fn test_continue_after_end() {
     assert!(decompressed == data);
 }
 
+/// Whether zstd refuses more input than the pledged size on the calling
+/// thread (from 1.6.0 on). Before that, a job fails on a worker thread.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+fn refuses_unpledged_input() -> bool {
+    const PLEDGED_SIZE_CHECK_VERSION: u32 = 10600;
+    zstd_safe::version_number() >= PLEDGED_SIZE_CHECK_VERSION
+}
+
 /// After a job failed, zstd up to 1.5.7 can leave a cleared job behind that
 /// the next multithreaded frame would hand to a worker: none is started.
+/// Later versions refuse the input before any job fails, and the workers
+/// stay usable.
 #[cfg(all(feature = "std", feature = "zstdmt"))]
 #[test]
 fn test_failed_multithreaded_job() {
@@ -1487,17 +1378,28 @@ fn test_failed_multithreaded_job() {
     let mut input = InBuffer::around(&data);
     // (Starting with `ZSTD_e_end` would pledge the size of the input.)
     let mut end_op = ZSTD_e_continue;
-    loop {
+    let code = loop {
         match cctx.compress_stream2(&mut output, &mut input, end_op) {
             Ok(0) if end_op == ZSTD_e_end => {
                 panic!("the frame should have failed")
             }
             Ok(_) => end_op = ZSTD_e_end,
-            Err(_) => break,
+            Err(code) => break code,
         }
-    }
+    };
+    // Safety: Just FFI
+    assert_eq!(
+        unsafe { zstd_safe::zstd_sys::ZSTD_getErrorCode(code) },
+        zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_srcSize_wrong
+    );
 
     let mut buffer = Vec::with_capacity(64);
+    if refuses_unpledged_input() {
+        cctx.compress2(&mut buffer, b"hello").unwrap();
+        cctx.set_parameter(CParameter::NbWorkers(4)).unwrap();
+        cctx.compress2(&mut buffer, b"hello").unwrap();
+        return;
+    }
     assert!(cctx.compress2(&mut buffer, b"hello").is_err());
     assert!(cctx.set_parameter(CParameter::NbWorkers(4)).is_err());
     cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
@@ -1508,7 +1410,8 @@ fn test_failed_multithreaded_job() {
 }
 
 /// A job can also fail while `compress2()` waits for the frame it abandons:
-/// it does not start a multithreaded frame then either.
+/// it does not start a multithreaded frame then either. (From zstd 1.6.0 on,
+/// the input is refused before any job starts.)
 #[cfg(all(feature = "std", feature = "zstdmt"))]
 #[test]
 fn test_failed_multithreaded_job_found_by_compress2() {
@@ -1522,14 +1425,19 @@ fn test_failed_multithreaded_job_found_by_compress2() {
     // With no room for output, this returns while the first job, which
     // takes more than the pledged size, still runs.
     let mut empty: [u8; 0] = [];
-    cctx.compress_stream2(
+    let res = cctx.compress_stream2(
         &mut OutBuffer::around(&mut empty[..]),
         &mut InBuffer::around(&data),
         ZSTD_e_continue,
-    )
-    .unwrap();
+    );
 
     let mut buffer = Vec::with_capacity(64);
+    if refuses_unpledged_input() {
+        assert!(res.is_err());
+        cctx.compress2(&mut buffer, b"hello").unwrap();
+        return;
+    }
+    res.unwrap();
     assert!(cctx.compress2(&mut buffer, b"hello").is_err());
     assert!(cctx.compress2(&mut buffer, b"hello").is_err());
     cctx.set_parameter(CParameter::NbWorkers(0)).unwrap();
@@ -1729,5 +1637,412 @@ fn test_one_shot_decompression_without_a_stream() {
             dctx.decompress(&mut out, &compressed).unwrap();
             assert_eq!(out, INPUT);
         }
+    }
+}
+
+/// `compress2()` records the frame it leaves in progress before the caller's
+/// `WriteBuf` runs again: a `write_from` that panics once zstd returned does
+/// not leave jobs running that the context knows nothing about.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_compress2_tracks_its_frame_before_write_buf_panics() {
+    use core::ffi::c_void;
+    use zstd_safe::{CCtx, CParameter, ResetDirective, SafeResult, WriteBuf};
+
+    /// Panics once zstd returned.
+    struct Panicking([u8; 64]);
+    unsafe impl WriteBuf for Panicking {
+        fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+        fn capacity(&self) -> usize {
+            self.0.len()
+        }
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.0.as_mut_ptr()
+        }
+        unsafe fn filled_until(&mut self, _: usize) {}
+        unsafe fn write_from<F>(&mut self, f: F) -> SafeResult
+        where
+            F: FnOnce(*mut c_void, usize) -> SafeResult,
+        {
+            let _ = f(self.0.as_mut_ptr().cast(), self.0.len());
+            panic!("write_from");
+        }
+    }
+
+    let input = words(24 << 20, 2);
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::CompressionLevel(1)).unwrap();
+    cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+    cctx.load_dictionary(&words(1 << 20, 1)).unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        cctx.compress2(&mut Panicking([0; 64]), &input)
+    }));
+    assert!(res.is_err());
+    // The frame did not fit: it is in progress, with jobs to wait for, and
+    // streaming calls are refused until a reset.
+    assert!(cctx.3.pending && cctx.3.jobs);
+    assert!(cctx.2.guard().is_err());
+    cctx.reset(ResetDirective::SessionOnly).unwrap();
+    assert!(!cctx.3.pending);
+    // Replaces the dictionary the jobs were reading.
+    check_round_trip(&mut cctx, &input, &words(64 << 10, 4));
+}
+
+/// A call that makes zstd drop the pledged size drops what the context
+/// remembers of it too, so it cannot pass for the size of a later frame.
+#[cfg(feature = "std")]
+#[test]
+fn test_pledged_size_dropped_with_the_session() {
+    use zstd_safe::CCtx;
+
+    let mut cctx = CCtx::create();
+    cctx.set_pledged_src_size(Some(100)).unwrap();
+    assert!(cctx.3.pledged_short);
+    let mut buffer = Vec::with_capacity(1024);
+    cctx.compress2(&mut buffer, INPUT).unwrap();
+    assert!(!cctx.3.pledged_short);
+
+    cctx.set_pledged_src_size(Some(100)).unwrap();
+    cctx.init(1).unwrap();
+    assert!(!cctx.3.pledged_short);
+}
+
+/// zstd clamps `NbWorkers` to its bounds: the context goes by the workers it
+/// kept, not the ones asked for.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_nb_workers_is_clamped() {
+    use zstd_safe::{CCtx, CParameter};
+
+    let mut cctx = CCtx::create();
+    // As a C `int`, this is -1, which zstd clamps to no workers at all.
+    cctx.set_parameter(CParameter::NbWorkers(u32::MAX)).unwrap();
+    assert!(!cctx.3.requested && !cctx.3.ever);
+
+    cctx.set_parameter(CParameter::NbWorkers(100_000)).unwrap();
+    assert!(cctx.3.requested && cctx.3.ever);
+}
+
+/// A destination whose `write_from` panics once zstd returned.
+#[cfg(feature = "std")]
+struct Unwinding(Vec<u8>);
+
+#[cfg(feature = "std")]
+unsafe impl zstd_safe::WriteBuf for Unwinding {
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+    unsafe fn filled_until(&mut self, n: usize) {
+        self.0.set_len(n);
+    }
+    unsafe fn write_from<F>(&mut self, f: F) -> zstd_safe::SafeResult
+    where
+        F: FnOnce(*mut core::ffi::c_void, usize) -> zstd_safe::SafeResult,
+    {
+        let _ = f(self.0.as_mut_ptr().cast(), self.0.capacity());
+        panic!("write_from");
+    }
+}
+
+/// The one-shot calls end their session as soon as zstd returns: a
+/// destination that panics afterwards does not leave a stream that carries
+/// on from the buffers and dictionary borrowed for that call.
+#[cfg(feature = "std")]
+#[test]
+fn test_one_shot_decompression_resets_before_write_buf_panics() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use zstd_safe::{DCtx, DDict, InBuffer, OutBuffer, SafeResult};
+
+    type OneShot = fn(&mut DCtx<'_>, &mut Unwinding, &[u8]) -> SafeResult;
+    let one_shots: [OneShot; 3] = [
+        |dctx, dst, src| dctx.decompress(dst, src),
+        |dctx, dst, src| {
+            dctx.decompress_using_dict(dst, src, &std::vec![b'd'; 1000])
+        },
+        |dctx, dst, src| {
+            let ddict = DDict::create(&[b'd'; 1000]);
+            dctx.decompress_using_ddict(dst, src, &ddict)
+        },
+    ];
+
+    let long = LONG_CONTENT.as_bytes();
+    let mut abandoned =
+        Vec::with_capacity(zstd_safe::compress_bound(long.len()));
+    zstd_safe::compress(&mut abandoned, long, 1).unwrap();
+    let mut compressed =
+        Vec::with_capacity(zstd_safe::compress_bound(INPUT.len()));
+    zstd_safe::compress(&mut compressed, INPUT, 1).unwrap();
+
+    for one_shot in one_shots {
+        // Whether the call fails (no room for output) or succeeds.
+        for capacity in [0, INPUT.len()] {
+            let mut dctx = DCtx::create();
+
+            // A stream that is abandoned with output still buffered...
+            let mut head = [0u8; 16];
+            dctx.decompress_stream(
+                &mut OutBuffer::around(&mut head[..]),
+                &mut InBuffer::around(&abandoned),
+            )
+            .unwrap();
+
+            // ... a one-shot job on the same context, which unwinds...
+            {
+                let source = compressed.clone();
+                let mut dst = Unwinding(Vec::with_capacity(capacity));
+                catch_unwind(AssertUnwindSafe(|| {
+                    one_shot(&mut dctx, &mut dst, &source)
+                }))
+                .unwrap_err();
+            }
+
+            // ... and a new stream, which must see nothing of either.
+            let mut decoded = Vec::with_capacity(INPUT.len() + 1);
+            let hint = dctx
+                .decompress_stream(
+                    &mut OutBuffer::around(&mut decoded),
+                    &mut InBuffer::around(&compressed),
+                )
+                .map_err(zstd_safe::get_error_name)
+                .unwrap();
+            assert_eq!(hint, 0);
+            assert_eq!(decoded, INPUT);
+        }
+    }
+}
+
+/// Same on the compression side.
+#[cfg(feature = "std")]
+#[test]
+fn test_one_shot_compression_resets_before_write_buf_panics() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use zstd_safe::{CCtx, CDict, InBuffer, OutBuffer, SafeResult};
+
+    type OneShot = fn(&mut CCtx<'_>, &mut Unwinding, &[u8]) -> SafeResult;
+    let one_shots: [OneShot; 4] = [
+        |cctx, dst, src| cctx.compress(dst, src, 1),
+        |cctx, dst, src| cctx.compress2(dst, src),
+        |cctx, dst, src| {
+            cctx.compress_using_dict(dst, src, &std::vec![b'd'; 1000], 1)
+        },
+        |cctx, dst, src| {
+            let cdict = CDict::create(&[b'd'; 1000], 1);
+            cctx.compress_using_cdict(dst, src, &cdict)
+        },
+    ];
+
+    let long = LONG_CONTENT.as_bytes();
+    let bound = zstd_safe::compress_bound(long.len());
+
+    for (i, one_shot) in one_shots.iter().enumerate() {
+        for capacity in [0, bound] {
+            let mut cctx = CCtx::create();
+            let mut compressed = Vec::with_capacity(bound);
+
+            // A stream that is abandoned with input still buffered...
+            cctx.compress_stream(
+                &mut OutBuffer::around(&mut compressed),
+                &mut InBuffer::around(INPUT),
+            )
+            .unwrap();
+            compressed.clear();
+
+            // ... a one-shot job on the same context, which unwinds...
+            {
+                let source = INPUT.to_vec();
+                let mut dst = Unwinding(Vec::with_capacity(capacity));
+                catch_unwind(AssertUnwindSafe(|| {
+                    one_shot(&mut cctx, &mut dst, &source)
+                }))
+                .unwrap_err();
+            }
+
+            // A failed `compress2` is left mid-frame, and says so: streaming
+            // waits for a reset.
+            if i == 1 && capacity == 0 {
+                cctx.compress_stream(
+                    &mut OutBuffer::around(&mut compressed),
+                    &mut InBuffer::around(long),
+                )
+                .unwrap_err();
+                assert!(compressed.is_empty());
+                cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+            }
+
+            // ... and a new stream, which must see nothing of either.
+            let mut output = OutBuffer::around(&mut compressed);
+            cctx.compress_stream(&mut output, &mut InBuffer::around(long))
+                .map_err(zstd_safe::get_error_name)
+                .unwrap();
+            let remaining = cctx
+                .end_stream(&mut output)
+                .map_err(zstd_safe::get_error_name)
+                .unwrap();
+            assert_eq!(remaining, 0);
+
+            let mut decoded = Vec::with_capacity(long.len());
+            zstd_safe::decompress(&mut decoded, &compressed)
+                .map_err(zstd_safe::get_error_name)
+                .unwrap();
+            assert_eq!(decoded, long);
+        }
+    }
+}
+
+/// `init_src_size()` pledges a size like `set_pledged_src_size()`: a short
+/// frame that fails on the calling thread does not pass for a failed job.
+#[cfg(all(feature = "std", feature = "experimental", feature = "zstdmt"))]
+#[test]
+#[allow(deprecated)]
+fn test_init_src_size_pledges_a_short_frame() {
+    use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer};
+
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+    cctx.init_src_size(1, 100).unwrap();
+    let mut buffer = Vec::with_capacity(1024);
+    let mut output = OutBuffer::around(&mut buffer);
+    cctx.compress_stream(&mut output, &mut InBuffer::around(&INPUT[..50]))
+        .unwrap();
+    // Less than what was pledged.
+    cctx.end_stream(&mut output).unwrap_err();
+    assert!(!cctx.3.broken);
+    cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+    buffer.clear();
+    cctx.compress2(&mut buffer, INPUT).unwrap();
+}
+
+/// An `NbWorkers` that zstd clamps to none is taken wherever `NbWorkers(0)`
+/// is.
+#[cfg(all(feature = "std", feature = "experimental", feature = "zstdmt"))]
+#[test]
+fn test_clamped_nb_workers_with_stable_out_buffer() {
+    use zstd_safe::{CCtx, CParameter};
+
+    let mut cctx = CCtx::create();
+    cctx.set_parameter(CParameter::StableOutBuffer(true))
+        .unwrap();
+    cctx.set_parameter(CParameter::NbWorkers(1)).unwrap_err();
+    cctx.set_parameter(CParameter::NbWorkers(0)).unwrap();
+    cctx.set_parameter(CParameter::NbWorkers(u32::MAX)).unwrap();
+}
+
+/// An output buffer whose position is past its end is refused before zstd
+/// sees it: zstd would fail without waiting for the frame's jobs, and the
+/// context would take the frame for over.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_output_position_past_the_end_keeps_the_frame() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use zstd_safe::zstd_sys::ZSTD_EndDirective::ZSTD_e_flush;
+    use zstd_safe::{CCtx, CParameter, InBuffer, OutBuffer, WriteBuf};
+
+    /// Reports a capacity that can shrink: at once, or (`.2`) only from
+    /// the second time it is asked.
+    struct Shrinking(Vec<u8>, usize, core::cell::Cell<bool>);
+    unsafe impl WriteBuf for Shrinking {
+        fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+        fn capacity(&self) -> usize {
+            if self.2.replace(false) {
+                self.0.capacity()
+            } else {
+                self.1
+            }
+        }
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            self.0.as_mut_ptr()
+        }
+        unsafe fn filled_until(&mut self, n: usize) {
+            self.0.set_len(n);
+        }
+    }
+
+    for late in [false, true] {
+        let input = words(24 << 20, 2);
+        let mut cctx = CCtx::create();
+        cctx.set_parameter(CParameter::CompressionLevel(1)).unwrap();
+        cctx.set_parameter(CParameter::NbWorkers(2)).unwrap();
+        cctx.load_dictionary(&words(1 << 20, 1)).unwrap();
+
+        let mut dst =
+            Shrinking(Vec::with_capacity(64), 64, Default::default());
+        let mut src = InBuffer::around(&input);
+        let pos = {
+            let mut output = OutBuffer::around(&mut dst);
+            while output.pos() <= 8 {
+                cctx.compress_stream2(&mut output, &mut src, ZSTD_e_flush)
+                    .unwrap();
+            }
+            output.pos()
+        };
+        assert!(cctx.3.pending && cctx.3.jobs);
+
+        dst.1 = 8;
+        dst.2.set(late);
+        let mut output = OutBuffer::around(&mut dst);
+        // As a buffer whose capacity shrank between two calls.
+        output.pos = pos;
+        catch_unwind(AssertUnwindSafe(|| {
+            cctx.compress_stream2(&mut output, &mut src, ZSTD_e_flush)
+        }))
+        .unwrap_err();
+        // Still known to be in progress, so abandoning it waits for the jobs.
+        assert!(cctx.3.pending && cctx.3.jobs);
+        cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+        check_round_trip(&mut cctx, &input, &words(64 << 10, 4));
+    }
+}
+
+/// A one-shot call whose destination panics before zstd is called leaves a
+/// multithreaded frame in progress as it was: still known, so still waited
+/// for and refused more input like any other.
+#[cfg(all(feature = "std", feature = "zstdmt"))]
+#[test]
+fn test_one_shot_that_panics_early_keeps_the_frame() {
+    use std::io::Cursor;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use zstd_safe::{CCtx, CDict, SafeResult};
+
+    type OneShot =
+        fn(&mut CCtx<'_>, &mut Cursor<Vec<u8>>, &[u8]) -> SafeResult;
+    let one_shots: [OneShot; 3] = [
+        |cctx, dst, src| cctx.compress(dst, src, 1),
+        |cctx, dst, src| {
+            cctx.compress_using_dict(dst, src, &std::vec![b'd'; 1000], 1)
+        },
+        |cctx, dst, src| {
+            let cdict = CDict::create(&[b'd'; 1000], 1);
+            cctx.compress_using_cdict(dst, src, &cdict)
+        },
+    ];
+
+    let input = words(24 << 20, 2);
+    for one_shot in one_shots {
+        let mut cctx = CCtx::create();
+        start_multithreaded_frame(&mut cctx, &input);
+        assert!(cctx.3.pending);
+
+        // A cursor past the end of its buffer panics when asked where to
+        // write, before the call gets to zstd.
+        let mut dst = Cursor::new(Vec::with_capacity(16));
+        dst.set_position(17);
+        catch_unwind(AssertUnwindSafe(|| {
+            one_shot(&mut cctx, &mut dst, INPUT)
+        }))
+        .unwrap_err();
+        assert!(cctx.3.pending);
+
+        cctx.reset(zstd_safe::ResetDirective::SessionOnly).unwrap();
+        check_round_trip(&mut cctx, &input, &words(64 << 10, 4));
     }
 }

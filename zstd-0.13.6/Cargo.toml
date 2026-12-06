@@ -13,7 +13,7 @@
 edition = "2018"
 rust-version = "1.64"
 name = "zstd"
-version = "0.13.5"
+version = "0.13.6"
 authors = ["Alexandre Bury <alexandre.bury@gmail.com>"]
 build = false
 exclude = [
@@ -106,7 +106,7 @@ name = "issue_182"
 path = "tests/issue_182.rs"
 
 [dependencies.zstd-safe]
-version = "7.4.1"
+version = "7.4.2"
 features = ["std"]
 default-features = false
 

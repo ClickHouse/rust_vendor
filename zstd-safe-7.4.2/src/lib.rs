@@ -70,14 +70,6 @@ pub type ErrorCode = usize;
 /// Either a success code (usually number of bytes written), or an error code.
 pub type SafeResult = Result<usize, ErrorCode>;
 
-/// The error code zstd itself returns when an allocation fails
-/// (`-ZSTD_error_memory_allocation` as a `size_t`), for the places where a
-/// context is allocated on the Rust side of a call.
-#[cfg(feature = "experimental")]
-const MEMORY_ALLOCATION_ERROR: ErrorCode =
-    (zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation as usize)
-        .wrapping_neg();
-
 /// The error code zstd itself returns for a parameter it does not support
 /// (`-ZSTD_error_parameter_unsupported` as a `size_t`), for the parameters
 /// that are refused on the Rust side of a call.
@@ -333,6 +325,19 @@ struct Workers {
     stable_out: bool,
 }
 
+/// The `NbWorkers` zstd keeps when it accepts `value`: it clamps the value to
+/// its bounds rather than refusing it.
+fn accepted_workers(value: c_int) -> u32 {
+    // Safety: Just FFI
+    let bounds = unsafe {
+        zstd_sys::ZSTD_cParam_getBounds(
+            zstd_sys::ZSTD_cParameter::ZSTD_c_nbWorkers,
+        )
+    };
+    let upper = bounds.upperBound.max(0);
+    value.max(bounds.lowerBound).max(0).min(upper) as u32
+}
+
 /// Compression context
 ///
 /// It is recommended to allocate a single context per thread and re-use it
@@ -395,6 +400,9 @@ impl<'a> CCtx<'a> {
     /// would then carry on from a state that still points at buffers and
     /// dictionaries borrowed for that one call. So reset explicitly: the next
     /// stream starts from scratch.
+    ///
+    /// Called as soon as zstd returns, inside the closure given to
+    /// `write_from`: that is the caller's code, which may panic afterwards.
     fn finish_one_shot(&mut self, res: SafeResult) -> SafeResult {
         self.reset(ResetDirective::SessionOnly).and(res)
     }
@@ -408,22 +416,26 @@ impl<'a> CCtx<'a> {
     ) -> SafeResult {
         // The one-shot calls run on the calling thread, but end by resetting
         // the session (see `finish_one_shot`), and overwrite the parameters a
-        // multithreaded frame left open was started with.
-        self.drain();
+        // multithreaded frame left open was started with: wait for its jobs
+        // first. That is done inside the closure, with the call it is for:
+        // `write_from` is the caller's code, and when it panics before
+        // running the closure, the frame is still in progress, and known as
+        // such.
         // Safety: ZSTD_compressCCtx returns how many bytes were written.
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
-                parse_code(zstd_sys::ZSTD_compressCCtx(
+                self.drain();
+                let res = parse_code(zstd_sys::ZSTD_compressCCtx(
                     self.0.as_ptr(),
                     buffer,
                     capacity,
                     ptr_void(src),
                     src.len(),
                     compression_level,
-                ))
+                ));
+                self.finish_one_shot(res)
             })
-        };
-        self.finish_one_shot(res)
+        }
     }
 
     /// Wraps the `ZSTD_compress2()` function.
@@ -432,24 +444,29 @@ impl<'a> CCtx<'a> {
         dst: &mut C,
         src: &[u8],
     ) -> SafeResult {
+        // What the call leaves behind is recorded as soon as zstd returns,
+        // inside the closure: `write_from` is the caller's code, and may
+        // panic after running it.
         if !self.3.requested {
             // Safety: ZSTD_compress2 returns how many bytes were written.
-            let res = unsafe {
+            return unsafe {
                 dst.write_from(|buffer, capacity| {
-                    parse_code(zstd_sys::ZSTD_compress2(
+                    let res = parse_code(zstd_sys::ZSTD_compress2(
                         self.0.as_ptr(),
                         buffer,
                         capacity,
                         ptr_void(src),
                         src.len(),
-                    ))
+                    ));
+                    // Unlike the others, this starts by resetting the
+                    // session, which drops the pledged size, and ends it when
+                    // it succeeds. When it fails, it stays mid-frame: make
+                    // streaming calls wait for an explicit reset.
+                    self.3.pledged_short = false;
+                    self.2.clear();
+                    self.2.record(res)
                 })
             };
-            // Unlike the others, this starts by resetting the session, and
-            // ends it when it succeeds. When it fails, it stays mid-frame:
-            // make streaming calls wait for an explicit reset.
-            self.2.clear();
-            return self.2.record(res);
         }
 
         // With worker threads, a frame this leaves in progress must be one
@@ -464,11 +481,9 @@ impl<'a> CCtx<'a> {
         // failed: check `broken` after.
         self.reset(ResetDirective::SessionOnly)?;
         self.guard_broken()?;
-        let mut raw = Ok(0);
-        let mut taken = 0;
         // Safety: ZSTD_compressStream2 reports how many bytes it wrote in
         // `output.pos`.
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
                 let mut output = zstd_sys::ZSTD_outBuffer {
                     dst: buffer,
@@ -480,28 +495,27 @@ impl<'a> CCtx<'a> {
                     size: src.len(),
                     pos: 0,
                 };
-                raw = parse_code(zstd_sys::ZSTD_compressStream2(
+                let raw = parse_code(zstd_sys::ZSTD_compressStream2(
                     self.0.as_ptr(),
                     &mut output,
                     &mut input,
                     zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
                 ));
-                taken = input.pos;
-                match raw {
+                self.track_frame(
+                    raw,
+                    zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+                    src.len(),
+                    input.pos,
+                );
+                let res = match raw {
                     Ok(0) => Ok(output.pos),
                     // As `ZSTD_compress2()`: the frame stays in progress.
                     Ok(_) => Err(DST_SIZE_TOO_SMALL_ERROR),
                     Err(code) => Err(code),
-                }
+                };
+                self.2.record(res)
             })
-        };
-        self.track_frame(
-            raw,
-            zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
-            src.len(),
-            taken,
-        );
-        self.2.record(res)
+        }
     }
 
     /// Wraps the `ZSTD_compress_usingDict()` function.
@@ -512,12 +526,12 @@ impl<'a> CCtx<'a> {
         dict: &[u8],
         compression_level: CompressionLevel,
     ) -> SafeResult {
-        // See `compress()`.
-        self.drain();
         // Safety: ZSTD_compress_usingDict returns how many bytes were written.
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
-                parse_code(zstd_sys::ZSTD_compress_usingDict(
+                // See `compress()`.
+                self.drain();
+                let res = parse_code(zstd_sys::ZSTD_compress_usingDict(
                     self.0.as_ptr(),
                     buffer,
                     capacity,
@@ -526,10 +540,10 @@ impl<'a> CCtx<'a> {
                     ptr_void(dict),
                     dict.len(),
                     compression_level,
-                ))
+                ));
+                self.finish_one_shot(res)
             })
-        };
-        self.finish_one_shot(res)
+        }
     }
 
     /// Wraps the `ZSTD_compress_usingCDict()` function.
@@ -539,22 +553,22 @@ impl<'a> CCtx<'a> {
         src: &[u8],
         cdict: &CDict<'_>,
     ) -> SafeResult {
-        // See `compress()`.
-        self.drain();
         // Safety: ZSTD_compress_usingCDict returns how many bytes were written.
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
-                parse_code(zstd_sys::ZSTD_compress_usingCDict(
+                // See `compress()`.
+                self.drain();
+                let res = parse_code(zstd_sys::ZSTD_compress_usingCDict(
                     self.0.as_ptr(),
                     buffer,
                     capacity,
                     ptr_void(src),
                     src.len(),
                     cdict.0.as_ptr(),
-                ))
+                ));
+                self.finish_one_shot(res)
             })
-        };
-        self.finish_one_shot(res)
+        }
     }
 
     /// Initializes the context with the given compression level.
@@ -569,6 +583,8 @@ impl<'a> CCtx<'a> {
         // This also resets the session and unloads the dictionary.
         self.drain();
         self.2.clear();
+        // zstd drops the pledged size.
+        self.3.pledged_short = false;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream(self.0.as_ptr(), compression_level)
@@ -587,6 +603,7 @@ impl<'a> CCtx<'a> {
     ) -> SafeResult {
         self.drain();
         self.2.clear();
+        self.3.pledged_short = false;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream_srcSize(
@@ -595,7 +612,13 @@ impl<'a> CCtx<'a> {
                 pledged_src_size as c_ulonglong,
             )
         };
-        parse_code(code)
+        let res = parse_code(code);
+        if res.is_ok() {
+            // See `Workers::short`. Here, zstd takes 0 for an unknown size.
+            self.3.pledged_short = pledged_src_size != 0
+                && pledged_src_size <= ZSTDMT_JOBSIZE_MIN as u64;
+        }
+        res
     }
 
     /// Wraps the `ZSTD_initCStream_usingDict()` function.
@@ -609,6 +632,8 @@ impl<'a> CCtx<'a> {
     ) -> SafeResult {
         self.drain();
         self.2.clear();
+        // zstd drops the pledged size.
+        self.3.pledged_short = false;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream_usingDict(
@@ -643,6 +668,8 @@ impl<'a> CCtx<'a> {
     {
         self.drain();
         self.2.clear();
+        // zstd drops the pledged size.
+        self.3.pledged_short = false;
         // Safety: Just FFI
         let code = unsafe {
             zstd_sys::ZSTD_initCStream_usingCDict(
@@ -946,7 +973,9 @@ impl<'a> CCtx<'a> {
                 }
             }
             // When a job failed, zstd waited for the others and reset the
-            // session (refused directives and buffers never get that far).
+            // session (refused directives never get that far, nor does an
+            // output position past the buffer's end, which zstd would refuse
+            // while jobs are running: see `OutBuffer::wrap()`).
             // Otherwise, there are no jobs. Either way, nothing is left to
             // wait for.
             Err(_) => {
@@ -1114,7 +1143,8 @@ impl<'a> CCtx<'a> {
             CParameter::NbWorkers(workers) => {
                 // zstd would resize the job table the old jobs still use.
                 self.guard_workers()?;
-                if workers != 0 {
+                // What zstd will make of the value, see `accepted_workers`.
+                if accepted_workers(workers as c_int) != 0 {
                     if self.3.broken {
                         return Err(STAGE_WRONG_ERROR);
                     }
@@ -1256,8 +1286,9 @@ impl<'a> CCtx<'a> {
             zstd_sys::ZSTD_CCtx_setParameter(self.0.as_ptr(), param, value)
         });
         if res.is_ok() && matches!(param, ZSTD_c_nbWorkers) {
-            self.3.requested = value != 0;
-            self.3.ever |= value != 0;
+            let workers = accepted_workers(value) != 0;
+            self.3.requested = workers;
+            self.3.ever |= workers;
         }
         #[cfg(feature = "experimental")]
         if res.is_ok() && matches!(param, ZSTD_c_stableOutBuffer) {
@@ -1312,36 +1343,6 @@ impl<'a> CCtx<'a> {
             return Err(STAGE_WRONG_ERROR);
         }
         Ok(())
-    }
-
-    /// Creates a copy of this context.
-    ///
-    /// This only works before any data has been compressed. An error will be
-    /// returned otherwise.
-    /// A poisoned context cannot be cloned until its session is reset.
-    /// A context on which `NbWorkers` was ever set to a non-zero value cannot
-    /// be cloned anymore.
-    #[cfg(feature = "experimental")]
-    #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
-    pub fn try_clone(
-        &self,
-        pledged_src_size: Option<u64>,
-    ) -> Result<Self, ErrorCode> {
-        // An error may leave the C context undefined; do not copy it.
-        self.2.guard()?;
-        self.guard_own_tables()?;
-        let context = Self::try_create().ok_or(MEMORY_ALLOCATION_ERROR)?;
-
-        // Safety: Just FFI
-        parse_code(unsafe {
-            zstd_sys::ZSTD_copyCCtx(
-                context.0.as_ptr(),
-                self.0.as_ptr(),
-                pledged_src_size.unwrap_or(CONTENTSIZE_UNKNOWN),
-            )
-        })?;
-
-        Ok(context)
     }
 
     /// Wraps the `ZSTD_getBlockSize()` function.
@@ -1489,9 +1490,6 @@ pub struct DCtx<'a>(
 /// What a `DCtx` remembers about its own use.
 #[derive(Clone, Copy, Debug, Default)]
 struct DState {
-    /// `RefMultipleDDicts` was ever enabled, see `try_clone`.
-    #[cfg(feature = "experimental")]
-    multiple_ddicts: bool,
     /// A streaming (or block) call ran since the session was last reset, so
     /// a stream may be open, see `finish_one_shot`.
     streamed: bool,
@@ -1539,6 +1537,9 @@ impl<'a> DCtx<'a> {
     /// skipping the reset saves a call per frame - which shows on tiny ones.
     ///
     /// Only the check is inlined: it runs once per frame.
+    ///
+    /// Called as soon as zstd returns, inside the closure given to
+    /// `write_from`: that is the caller's code, which may panic afterwards.
     #[inline]
     fn finish_one_shot(&mut self, res: SafeResult) -> SafeResult {
         if self.3.streamed || self.2.guard().is_err() {
@@ -1565,18 +1566,18 @@ impl<'a> DCtx<'a> {
         dst: &mut C,
         src: &[u8],
     ) -> SafeResult {
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
-                parse_code(zstd_sys::ZSTD_decompressDCtx(
+                let res = parse_code(zstd_sys::ZSTD_decompressDCtx(
                     self.0.as_ptr(),
                     buffer,
                     capacity,
                     ptr_void(src),
                     src.len(),
-                ))
+                ));
+                self.finish_one_shot(res)
             })
-        };
-        self.finish_one_shot(res)
+        }
     }
 
     /// Fully decompress the given frame using a dictionary.
@@ -1593,9 +1594,9 @@ impl<'a> DCtx<'a> {
         src: &[u8],
         dict: &[u8],
     ) -> SafeResult {
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
-                parse_code(zstd_sys::ZSTD_decompress_usingDict(
+                let res = parse_code(zstd_sys::ZSTD_decompress_usingDict(
                     self.0.as_ptr(),
                     buffer,
                     capacity,
@@ -1603,10 +1604,10 @@ impl<'a> DCtx<'a> {
                     src.len(),
                     ptr_void(dict),
                     dict.len(),
-                ))
+                ));
+                self.finish_one_shot(res)
             })
-        };
-        self.finish_one_shot(res)
+        }
     }
 
     /// Fully decompress the given frame using a dictionary.
@@ -1620,19 +1621,19 @@ impl<'a> DCtx<'a> {
         src: &[u8],
         ddict: &DDict<'_>,
     ) -> SafeResult {
-        let res = unsafe {
+        unsafe {
             dst.write_from(|buffer, capacity| {
-                parse_code(zstd_sys::ZSTD_decompress_usingDDict(
+                let res = parse_code(zstd_sys::ZSTD_decompress_usingDDict(
                     self.0.as_ptr(),
                     buffer,
                     capacity,
                     ptr_void(src),
                     src.len(),
                     ddict.0.as_ptr(),
-                ))
+                ));
+                self.finish_one_shot(res)
             })
-        };
-        self.finish_one_shot(res)
+        }
     }
 
     /// Initializes an existing `DStream` for decompression.
@@ -1808,9 +1809,6 @@ impl<'a> DCtx<'a> {
             }
             #[cfg(feature = "experimental")]
             RefMultipleDDicts(value) => {
-                // From now on `ref_ddict` may allocate the table of
-                // dictionaries, which zstd keeps until the context is freed.
-                self.3.multiple_ddicts |= value;
                 (ZSTD_d_refMultipleDDicts, value as c_int)
             }
 
@@ -1918,87 +1916,6 @@ impl<'a> DCtx<'a> {
                 block.len(),
             )
         }
-    }
-
-    /// Creates a copy of this context.
-    ///
-    /// This only works before any data has been decompressed. An error will be
-    /// returned otherwise.
-    /// A poisoned context cannot be cloned until its session is reset.
-    /// The copy always starts at the beginning of a frame.
-    ///
-    /// A dictionary this context merely references (see [`DCtx::ref_ddict`])
-    /// is referenced by the copy too. One it owns cannot be shared, so an
-    /// error is also returned while a dictionary from
-    /// [`DCtx::load_dictionary`] or a prefix from [`DCtx::ref_prefix`] is set,
-    /// and once [`DParameter::RefMultipleDDicts`] has been enabled.
-    #[cfg(feature = "experimental")]
-    #[cfg_attr(feature = "doc-cfg", doc(cfg(feature = "experimental")))]
-    pub fn try_clone(&self) -> Result<Self, ErrorCode> {
-        use zstd_sys::ZSTD_dParameter::{
-            ZSTD_d_experimentalParam2 as ZSTD_d_stableOutBuffer,
-            ZSTD_d_windowLogMax,
-        };
-
-        // An error may leave the C context undefined; do not copy it.
-        self.2.guard()?;
-        let mut context = Self::try_create().ok_or(MEMORY_ALLOCATION_ERROR)?;
-
-        // `ZSTD_copyDCtx()` is a plain `memcpy`, so a dictionary `self` owns
-        // would end up owned, and freed, by both contexts. A loaded dictionary
-        // or prefix shows up as memory a new context does not use - as do the
-        // streaming buffers, once data has been decompressed. The table behind
-        // `RefMultipleDDicts` is not counted there, and outlives the
-        // parameter, hence the flag.
-        if self.3.multiple_ddicts || self.sizeof() != context.sizeof() {
-            return Err(STAGE_WRONG_ERROR);
-        }
-
-        // `ZSTD_copyDCtx` stops where the streaming buffers start and leaves
-        // the parameters stored past that point (the window limit and the
-        // output buffer mode) at their defaults. Carry them over explicitly,
-        // on the fresh context so that it is still in its initial stage; the
-        // copy below does not touch these fields.
-        // Only for values that differ: the window limit reads back as a log,
-        // which rounds zstd's default limit down.
-        let get = |dctx: &Self, param| {
-            let mut value: c_int = 0;
-            // Safety: Just FFI
-            parse_code(unsafe {
-                zstd_sys::ZSTD_DCtx_getParameter(
-                    dctx.0.as_ptr(),
-                    param,
-                    &mut value,
-                )
-            })
-            .map(|_| value)
-        };
-        for param in [ZSTD_d_windowLogMax, ZSTD_d_stableOutBuffer] {
-            let value = get(self, param)?;
-            if value == get(&context, param)? {
-                continue;
-            }
-            // Safety: Just FFI
-            parse_code(unsafe {
-                zstd_sys::ZSTD_DCtx_setParameter(
-                    context.0.as_ptr(),
-                    param,
-                    value,
-                )
-            })?;
-        }
-
-        // Safety: Just FFI
-        unsafe {
-            zstd_sys::ZSTD_copyDCtx(context.0.as_ptr(), self.0.as_ptr())
-        };
-
-        // The position within a frame is copied, but not the state that goes
-        // with it (a partial header, a legacy context), so start from a frame
-        // boundary rather than run on what the new context never initialized.
-        context.reset(ResetDirective::SessionOnly)?;
-
-        Ok(context)
     }
 }
 
@@ -2660,10 +2577,21 @@ impl<'a, C: WriteBuf + ?Sized> OutBuffer<'a, C> {
     }
 
     fn wrap<'b>(&'b mut self) -> OutBufferWrapper<'b, 'a, C> {
+        // The capacity is the caller's to report (`WriteBuf`), and may have
+        // shrunk since the position was set. zstd refuses a position past
+        // the end before doing anything, and `set_pos()` would panic on it
+        // once the call returned: do it first, while a compression context
+        // still knows about the frame it has in progress. The capacity is
+        // read once, so zstd gets the one that was checked.
+        let capacity = self.dst.capacity();
+        if self.pos > capacity {
+            panic!("Given position outside of the buffer bounds.");
+        }
+
         OutBufferWrapper {
             buf: zstd_sys::ZSTD_outBuffer {
                 dst: ptr_mut_void(self.dst),
-                size: self.dst.capacity(),
+                size: capacity,
                 pos: self.pos,
             },
             parent: self,
@@ -3088,6 +3016,8 @@ pub enum CParameter {
     /// return, and the actual compression is done in the background (until a flush is requested).
     /// A context compressing that way from a borrowed dictionary or prefix
     /// must not be leaked, see [`CCtx`](CCtx#worker-threads-and-leaks).
+    ///
+    /// zstd clamps the value to its bounds instead of refusing it.
     ///
     /// Note: this will only work if the `zstdmt` feature is activated.
     NbWorkers(u32),
