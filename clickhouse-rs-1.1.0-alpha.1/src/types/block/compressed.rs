@@ -6,7 +6,6 @@ use std::{
 };
 
 use byteorder::{LittleEndian, WriteBytesExt};
-use clickhouse_rs_cityhash_sys::{city_hash_128, UInt128};
 use lz4::liblz4::LZ4_decompress_safe;
 
 use crate::{
@@ -14,7 +13,15 @@ use crate::{
     errors::{Error, Result},
 };
 
+const METHOD_LZ4: u8 = 0x82;
+const METHOD_ZSTD: u8 = 0x90;
 const DBMS_MAX_COMPRESSED_SIZE: u32 = 0x4000_0000; // 1GB
+
+/// CityHash 1.0.2 (the one ClickHouse uses) as it goes on the wire (little endian).
+pub(crate) fn city_hash_128(data: &[u8]) -> u128 {
+    // ClickHouse writes the low half first, while cityhash-rs keeps it in the high bits.
+    cityhash_rs::cityhash_102_128(data).rotate_right(64)
+}
 
 pub(crate) struct CompressedReader<'a, R> {
     reader: &'a mut R,
@@ -65,13 +72,12 @@ fn decompress_buffer<R>(reader: &mut R, mut buffer: Vec<u8>) -> Result<Vec<u8>>
 where
     R: ReadEx,
 {
-    let h = UInt128 {
-        lo: reader.read_scalar()?,
-        hi: reader.read_scalar()?,
-    };
+    let lo: u64 = reader.read_scalar()?;
+    let hi: u64 = reader.read_scalar()?;
+    let h = (u128::from(hi) << 64) | u128::from(lo);
 
     let method: u8 = reader.read_scalar()?;
-    if method != 0x82 {
+    if method != METHOD_LZ4 && method != METHOD_ZSTD {
         let message: String = format!("unsupported compression method {method}");
         return Err(raise_error(message));
     }
@@ -86,7 +92,7 @@ where
     buffer.resize(compressed as usize, 0_u8);
     {
         let mut cursor = io::Cursor::new(&mut buffer);
-        cursor.write_u8(0x82)?;
+        cursor.write_u8(method)?;
         cursor.write_u32::<LittleEndian>(compressed)?;
         cursor.write_u32::<LittleEndian>(original)?;
     }
@@ -94,6 +100,11 @@ where
 
     if h != city_hash_128(&buffer) {
         return Err(raise_error("data was corrupted".to_string()));
+    }
+
+    if method == METHOD_ZSTD {
+        return zstd::bulk::decompress(&buffer[9..], original as usize)
+            .map_err(|e| raise_error(format!("can't decompress zstd data: {e}")));
     }
 
     let data = vec![0_u8; original as usize];
@@ -122,6 +133,12 @@ mod test {
     use super::*;
 
     #[test]
+    fn test_city_hash_128() {
+        let expected = (0x13a9176355b20d7e_u128 << 64) | 0x900ff195577748fe;
+        assert_eq!(city_hash_128(b"abc"), expected);
+    }
+
+    #[test]
     fn test_decompress() {
         let expected = [
             1u8, 0, 2, 255, 255, 255, 255, 0, 1, 1, 1, 115, 6, 83, 116, 114, 105, 110, 103, 3, 97,
@@ -133,6 +150,26 @@ mod test {
             0, 0, 23, 0, 0, 0, 240, 8, 1, 0, 2, 255, 255, 255, 255, 0, 1, 1, 1, 115, 6, 83, 116,
             114, 105, 110, 103, 3, 97, 98, 99,
         ];
+
+        let mut cursor = io::Cursor::new(&source[..]);
+        let actual = decompress_buffer(&mut cursor, Vec::new()).unwrap();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_decompress_zstd() {
+        let expected = b"abcabcabcabcabcabcabcabcabcabc".repeat(10);
+        let payload = zstd::bulk::compress(&expected, 1).unwrap();
+
+        let mut frame = vec![METHOD_ZSTD];
+        frame.extend_from_slice(&(payload.len() as u32 + 9).to_le_bytes());
+        frame.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+
+        let mut source = Vec::new();
+        source.extend_from_slice(&city_hash_128(&frame).to_le_bytes());
+        source.extend_from_slice(&frame);
 
         let mut cursor = io::Cursor::new(&source[..]);
         let actual = decompress_buffer(&mut cursor, Vec::new()).unwrap();
