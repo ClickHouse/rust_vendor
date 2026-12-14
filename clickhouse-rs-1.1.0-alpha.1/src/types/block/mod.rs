@@ -9,7 +9,6 @@ use std::{
 
 use byteorder::{LittleEndian, WriteBytesExt};
 use chrono_tz::Tz;
-use clickhouse_rs_cityhash_sys::city_hash_128;
 use lz4::liblz4::{LZ4_compressBound, LZ4_compress_default};
 
 use crate::{
@@ -323,9 +322,9 @@ impl<K: ColumnType> Block<K> {
                 cursor.write_u32::<LittleEndian>(tmp.len() as u32).unwrap();
             }
 
-            let hash = city_hash_128(&buf);
-            encoder.write(hash.lo);
-            encoder.write(hash.hi);
+            let hash = compressed::city_hash_128(&buf);
+            encoder.write(hash as u64);
+            encoder.write((hash >> 64) as u64);
             encoder.write_bytes(buf.as_ref());
         } else {
             self.info.write(encoder);
