@@ -77,11 +77,9 @@ path = "benches/atomic_cell.rs"
 
 [dependencies]
 
-[dev-dependencies.rand]
-version = "0.8"
-
-[dev-dependencies.rustversion]
-version = "1"
+[dev-dependencies]
+rand = "0.8"
+rustversion = "1"
 
 [target."cfg(crossbeam_loom)".dependencies.loom]
 version = "0.7.1"
