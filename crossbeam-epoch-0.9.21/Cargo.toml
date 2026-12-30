@@ -76,10 +76,11 @@ path = "benches/pin.rs"
 
 [dependencies.crossbeam-utils]
 version = "0.8.18"
+path = "../crossbeam-utils"
 default-features = false
 
-[dev-dependencies.rand]
-version = "0.8"
+[dev-dependencies]
+rand = "0.8"
 
 [target."cfg(crossbeam_loom)".dependencies.loom-crate]
 version = "0.7.1"
