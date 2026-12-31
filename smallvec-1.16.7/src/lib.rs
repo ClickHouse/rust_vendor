@@ -444,25 +444,60 @@ impl<'a, T: Array> FusedIterator for Drain<'a, T> {}
 
 impl<'a, T: 'a + Array> Drop for Drain<'a, T> {
     fn drop(&mut self) {
-        self.for_each(drop);
+        struct Guard<A: Array> {
+            vec: NonNull<SmallVec<A>>,
+            start: usize,
+            length: usize
+        }
 
-        if self.tail_len > 0 {
-            unsafe {
-                let source_vec = self.vec.as_mut();
-
-                // memmove back untouched tail, update to new length
-                let start = source_vec.len();
-                let tail = self.tail_start;
-                if tail != start {
-                    // as_mut_ptr creates a &mut, invalidating other pointers.
-                    // This pattern avoids calling it with a pointer already
-                    // present.
-                    let ptr = source_vec.as_mut_ptr();
-                    let src = ptr.add(tail);
-                    let dst = ptr.add(start);
-                    ptr::copy(src, dst, self.tail_len);
+        impl<A: Array> Drop for Guard<A> {
+            fn drop(&mut self) {
+                if self.length > 0 {
+                    // SAFETY: `vec` points to the SmallVec borrowed by Drain,
+                    // and the tail elements have not been moved or dropped.
+                    unsafe {
+                        // as_mut_ptr creates a &mut, invalidating other
+                        // pointers.
+                        let source_vec = self.vec.as_mut();
+                        let start = source_vec.len();
+                        let tail = self.start;
+                        if tail != start {
+                            let ptr = source_vec.as_mut_ptr();
+                            let src = ptr.add(tail);
+                            let dst = ptr.add(start);
+                            ptr::copy(src, dst, self.length);
+                        }
+                        source_vec.set_len(start + self.length);
+                    }
                 }
-                source_vec.set_len(start + self.tail_len);
+            }
+        }
+
+        let _guard = Guard {
+            vec: self.vec,
+            start: self.tail_start,
+            length: self.tail_len
+        };
+
+        let remaining_len = self.iter.len();
+        let remaining_start = if remaining_len == 0 || mem::size_of::<T::Item>() == 0 {
+            0
+        } else {
+            (self.iter.as_slice().as_ptr() as usize
+                - unsafe { self.vec.as_ref().as_ptr() } as usize)
+                / mem::size_of::<T::Item>()
+        };
+        self.iter = [].iter();
+
+        if remaining_len > 0 {
+            // SAFETY: `remaining_start..remaining_start + remaining_len` is the
+            // initialized range still owned by Drain and excluded from the
+            // vector's length
+            unsafe {
+                ptr::drop_in_place(slice::from_raw_parts_mut(
+                    self.vec.as_mut().as_mut_ptr().add(remaining_start),
+                    remaining_len
+                ));
             }
         }
     }
@@ -521,11 +556,11 @@ where
 
     fn next(&mut self) -> Option<T::Item> {
         unsafe {
+            let base = self.vec.as_mut_ptr();
             while self.idx < self.old_len {
                 let i = self.idx;
-                let v = slice::from_raw_parts_mut(self.vec.as_mut_ptr(), self.old_len);
                 self.panic_flag = true;
-                let drained = (self.pred)(&mut v[i]);
+                let drained = (self.pred)(&mut *base.add(i));
                 self.panic_flag = false;
                 // Update the index *after* the predicate is called. If the
                 // index is updated prior and the predicate
@@ -534,12 +569,10 @@ where
                 self.idx += 1;
                 if drained {
                     self.del += 1;
-                    return Some(ptr::read(&v[i]));
+                    return Some(ptr::read(base.add(i)));
                 } else if self.del > 0 {
                     let del = self.del;
-                    let src: *const Self::Item = &v[i];
-                    let dst: *mut Self::Item = &mut v[i - del];
-                    ptr::copy_nonoverlapping(src, dst, 1);
+                    ptr::copy_nonoverlapping(base.add(i), base.add(i - del), 1);
                 }
             }
             None
@@ -1015,6 +1048,7 @@ impl<A: Array> SmallVec<A> {
     ///
     /// assert_eq!(&*small_vec, &[1, 2, 3, 4, 5]);
     /// ```
+    /// Any elements in `buf` after `len` are forgotten and will not be dropped.
     #[inline]
     pub fn from_buf_and_len(buf: A, len: usize) -> SmallVec<A> {
         assert!(len <= A::size());
@@ -1037,6 +1071,8 @@ impl<A: Array> SmallVec<A> {
     ///
     /// assert_eq!(&*small_vec, &[1, 2, 3, 4, 5]);
     /// ```
+    /// Any initialized elements in `buf` after `len` are forgotten and will not
+    /// be dropped.
     #[inline]
     pub unsafe fn from_buf_and_len_unchecked(buf: MaybeUninit<A>, len: usize) -> SmallVec<A> {
         SmallVec {
@@ -2455,7 +2491,8 @@ where A::Item: Clone
 }
 
 impl<A: Array> Drop for IntoIter<A> {
-    fn drop(&mut self) { for _ in self {} }
+    // SAFETY: we drop the underlying slice items
+    fn drop(&mut self) { unsafe { ptr::drop_in_place(self.as_mut_slice()) } }
 }
 
 impl<A: Array> Iterator for IntoIter<A> {
@@ -2621,6 +2658,9 @@ impl<T, const N: usize> SmallVec<[T; N]> {
     /// This is a `const` version of [`SmallVec::from_buf_and_len_unchecked`]
     /// that is enabled by the feature `const_new`, with the limitation that it
     /// only works for arrays.
+    ///
+    /// Any elements in `items` after `len` are forgotten and will not be
+    /// dropped.
     #[cfg_attr(docsrs, doc(cfg(feature = "const_new")))]
     #[inline]
     pub const unsafe fn from_const_with_len_unchecked(items: [T; N], len: usize) -> Self {
@@ -2699,8 +2739,7 @@ use bincode::{
     de::{
         BorrowDecoder,
         Decode,
-        Decoder,
-        read::Reader
+        Decoder
     },
     enc::{
         Encode,
@@ -2712,6 +2751,110 @@ use bincode::{
         EncodeError
     }
 };
+
+/// Most items accepted when decoding a `SmallVec` of a zero-sized item type.
+///
+/// A zero-sized item takes no memory and `claim_container_read` charges
+/// nothing for it, so neither the allocator nor the decoder limit bounds an
+/// untrusted length prefix, and decoding would loop `len` times (up to
+/// `u64::MAX`). Anything above this is rejected instead.
+#[cfg(feature = "impl_bincode")]
+const BINCODE_MAX_ZST_ITEMS: usize = 1 << 24;
+
+/// Rejects a length prefix that is too large for zero-sized items of type `T`.
+#[cfg(feature = "impl_bincode")]
+fn bincode_check_zst_len<T>(len: usize) -> Result<(), DecodeError> {
+    if core::mem::size_of::<T>() == 0 && len > BINCODE_MAX_ZST_ITEMS {
+        Err(DecodeError::LimitExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "impl_bincode")]
+mod bincode_support {
+    use {
+        super::{
+            Array,
+            SmallVec
+        },
+        bincode::{
+            de::read::Reader,
+            error::DecodeError
+        }
+    };
+
+    /// First step of the proportional-growth reader, in bytes.
+    const MIN_CHUNK: usize = 16 * 1024;
+    /// Most that is reserved up front for non-`u8` items, in bytes. The length
+    /// prefix is untrusted, so it must not be able to force a large allocation
+    /// by itself.
+    const MAX_PREALLOC_BYTES: usize = 1024 * 1024;
+
+    pub(super) fn alloc_error() -> DecodeError {
+        DecodeError::Other("smallvec: failed to allocate for decoded length")
+    }
+
+    /// Number of items to reserve before decoding `len` items of type `T`.
+    pub(super) fn prealloc<T>(len: usize) -> usize {
+        (MAX_PREALLOC_BYTES / core::mem::size_of::<T>().max(1)).min(len)
+    }
+
+    /// Appends `len` zeroed bytes to `vec` and fills them from `reader`.
+    ///
+    /// # Safety
+    /// `A::Item` must be `u8` and `vec` must have spare capacity for `len`
+    /// elements.
+    unsafe fn zero_and_read<A: Array, R: Reader>(
+        vec: &mut SmallVec<A>,
+        len: usize,
+        reader: &mut R
+    ) -> Result<(), DecodeError> {
+        let old = vec.len();
+        core::ptr::write_bytes(vec.as_mut_ptr().add(old), 0, len);
+        vec.set_len(old + len);
+        let tail: &mut [A::Item] = &mut vec.as_mut_slice()[old..];
+        let tail = core::mem::transmute::<&mut [A::Item], &mut [u8]>(tail);
+        reader.read(tail)
+    }
+
+    /// Reads exactly `len` bytes from `reader` into the empty `vec`.
+    ///
+    /// If the reader can already see all `len` bytes (`peek_read`, e.g. a slice
+    /// reader), they are copied straight into one exact allocation. Otherwise
+    /// the buffer grows in steps proportional to the bytes already received, so
+    /// a bogus length prefix cannot make us allocate or zero much more than the
+    /// input really contains.
+    ///
+    /// # Safety
+    /// `A::Item` must be `u8`.
+    pub(super) unsafe fn read_bytes<A: Array, R: Reader>(
+        vec: &mut SmallVec<A>,
+        len: usize,
+        reader: &mut R
+    ) -> Result<(), DecodeError> {
+        if let Some(src) = reader.peek_read(len) {
+            vec.try_reserve_exact(len).map_err(|_| alloc_error())?;
+            // SAFETY: A::Item is u8, capacity >= len, and src holds len bytes.
+            core::ptr::copy_nonoverlapping(src.as_ptr(), vec.as_mut_ptr() as *mut u8, len);
+            vec.set_len(len);
+            reader.consume(len);
+            return Ok(());
+        }
+        let mut remaining = len;
+        while remaining > 0 {
+            let step = remaining.min(vec.len().max(MIN_CHUNK));
+            if step == remaining {
+                vec.try_reserve_exact(step).map_err(|_| alloc_error())?;
+            } else {
+                vec.try_reserve(step).map_err(|_| alloc_error())?;
+            }
+            zero_and_read(vec, step, reader)?;
+            remaining -= step;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(feature = "impl_bincode")]
 impl<A, Context> Decode<Context> for SmallVec<A>
@@ -2726,31 +2869,23 @@ where
             .try_into()
             .map_err(|_| DecodeError::OutsideUsizeRange(len))?;
         decoder.claim_container_read::<A::Item>(len)?;
+        bincode_check_zst_len::<A::Item>(len)?;
 
-        let mut vec = SmallVec::with_capacity(len);
         if unty::type_equal::<A::Item, u8>() {
-            // Initialize the smallvec's buffer.  Note that we need to do this
-            // through the raw pointer as we cannot name the type
-            // [u8; N] even though A::Item is u8.
-            let ptr = vec.as_mut_ptr();
-            // SAFETY: A::Item is u8 and the smallvec has been allocated with
-            // enough capacity
-            unsafe {
-                core::ptr::write_bytes(ptr, 0, len);
-                vec.set_len(len);
-            }
-            // Read the data into the smallvec's buffer.
-            let slice = vec.as_mut_slice();
+            let mut vec = SmallVec::new();
             // SAFETY: A::Item is u8
-            let slice = unsafe { core::mem::transmute::<&mut [A::Item], &mut [u8]>(slice) };
-            decoder.reader().read(slice)?;
+            unsafe { bincode_support::read_bytes(&mut vec, len, decoder.reader())? };
+            Ok(vec)
         } else {
+            let mut vec = SmallVec::new();
+            vec.try_reserve_exact(bincode_support::prealloc::<A::Item>(len))
+                .map_err(|_| bincode_support::alloc_error())?;
             for _ in 0..len {
                 decoder.unclaim_bytes_read(core::mem::size_of::<A::Item>());
                 vec.push(A::Item::decode(decoder)?);
             }
+            Ok(vec)
         }
-        Ok(vec)
     }
 }
 
@@ -2769,31 +2904,23 @@ where
             .try_into()
             .map_err(|_| DecodeError::OutsideUsizeRange(len))?;
         decoder.claim_container_read::<A::Item>(len)?;
+        bincode_check_zst_len::<A::Item>(len)?;
 
-        let mut vec = SmallVec::with_capacity(len);
         if unty::type_equal::<A::Item, u8>() {
-            // Initialize the smallvec's buffer.  Note that we need to do this
-            // through the raw pointer as we cannot name the type
-            // [u8; N] even though A::Item is u8.
-            let ptr = vec.as_mut_ptr();
-            // SAFETY: A::Item is u8 and the smallvec has been allocated with
-            // enough capacity
-            unsafe {
-                core::ptr::write_bytes(ptr, 0, len);
-                vec.set_len(len);
-            }
-            // Read the data into the smallvec's buffer.
-            let slice = vec.as_mut_slice();
+            let mut vec = SmallVec::new();
             // SAFETY: A::Item is u8
-            let slice = unsafe { core::mem::transmute::<&mut [A::Item], &mut [u8]>(slice) };
-            decoder.reader().read(slice)?;
+            unsafe { bincode_support::read_bytes(&mut vec, len, decoder.reader())? };
+            Ok(vec)
         } else {
+            let mut vec = SmallVec::new();
+            vec.try_reserve_exact(bincode_support::prealloc::<A::Item>(len))
+                .map_err(|_| bincode_support::alloc_error())?;
             for _ in 0..len {
                 decoder.unclaim_bytes_read(core::mem::size_of::<A::Item>());
                 vec.push(A::Item::borrow_decode(decoder)?);
             }
+            Ok(vec)
         }
-        Ok(vec)
     }
 }
 
