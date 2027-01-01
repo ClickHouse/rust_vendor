@@ -289,8 +289,16 @@ name = "oracle_flashback"
 path = "tests/oracle_flashback.rs"
 
 [[test]]
+name = "postgres_division_clickhouse"
+path = "tests/postgres_division_clickhouse.rs"
+
+[[test]]
 name = "postgres_explain_options"
 path = "tests/postgres_explain_options.rs"
+
+[[test]]
+name = "postgres_recursive_cte"
+path = "tests/postgres_recursive_cte.rs"
 
 [[test]]
 name = "postgres_regexp_clickhouse"
@@ -422,9 +430,11 @@ harness = false
 
 [dependencies.polyglot-sql-ast-derive]
 version = "0.14.13"
+path = "../polyglot-sql-ast-derive"
 
 [dependencies.polyglot-sql-function-catalogs]
 version = "0.14.13"
+path = "../polyglot-sql-function-catalogs"
 optional = true
 default-features = false
 
@@ -456,15 +466,11 @@ features = ["alloc"]
 optional = true
 default-features = false
 
+[dev-dependencies]
+once_cell = "1.19"
+pretty_assertions = "1.4"
+stats_alloc = "0.1"
+
 [dev-dependencies.criterion]
 version = "0.5"
 features = ["html_reports"]
-
-[dev-dependencies.once_cell]
-version = "1.19"
-
-[dev-dependencies.pretty_assertions]
-version = "1.4"
-
-[dev-dependencies.stats_alloc]
-version = "0.1"
