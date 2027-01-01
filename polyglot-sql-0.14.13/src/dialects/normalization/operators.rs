@@ -2117,6 +2117,13 @@ fn expression_integer_type(expression: &Expression, source: DialectType) -> Opti
             let right = expression_integer_type(&binary.right, source)?;
             Some(if left.0 >= right.0 { left } else { right })
         }
+        // For PostgreSQL, the annotations only come from binding derived
+        // columns in `resolve_postgres_division_columns`. The annotator does
+        // not follow PostgreSQL return types for other expressions (e.g. it
+        // keeps the first argument type for NULLIF and the argument type for
+        // SIGN), so trust it for columns only.
+        Expression::Column(_) => expression.inferred_type().and_then(canonical_integer_type),
+        _ if source == DialectType::PostgreSQL => None,
         _ => expression.inferred_type().and_then(canonical_integer_type),
     }
 }

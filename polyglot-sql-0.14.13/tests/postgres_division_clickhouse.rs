@@ -47,6 +47,10 @@ fn never_guesses_integer_from_a_single_branch() {
         "SELECT x / 2 FROM (SELECT unknown_fn() + 1 AS x) AS t",
         "SELECT GREATEST(7, 4.5) / 2",
         "SELECT x / 2 FROM (SELECT COALESCE(y, 7) AS x FROM t) AS u",
+        "SELECT NULLIF(7, 0.5) / 2",
+        "SELECT NULLIF(x, 0.5) / 2 FROM (SELECT 7 AS x) AS t",
+        "SELECT SIGN(7) / 2",
+        "SELECT SIGN(7) / 2, t.x FROM (SELECT 1 AS x) AS t",
     ] {
         let out = transpile(sql, DialectType::PostgreSQL, DialectType::ClickHouse).unwrap();
         assert!(!out[0].contains("intDiv("), "{sql}: {out:?}");
