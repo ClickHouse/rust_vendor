@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "919d70e2365bcb965df1277cfcbacaa2798fa53a"
+  },
+  "path_in_vcs": "crates/polyglot-sql-ast-derive"
+}
