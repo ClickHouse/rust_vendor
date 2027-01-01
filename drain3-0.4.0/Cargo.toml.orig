@@ -1,0 +1,39 @@
+[package]
+name = "drain3"
+version = "0.4.0"
+edition = "2021"
+rust-version = "1.82"
+authors = ["Akshat Agarwal <hey@akshat.dev>"]
+description = "Fast Drain log template miner: logpai/Drain3-compatible clusters, zero-copy parameters, masking, LRU, snapshots"
+license = "Apache-2.0"
+repository = "https://github.com/akshatagarwl/drain3"
+documentation = "https://docs.rs/drain3"
+readme = "README.md"
+keywords = ["log", "parsing", "template", "drain", "clustering"]
+categories = ["algorithms", "text-processing", "parser-implementations"]
+exclude = ["bench/", ".github/", ".swarm/", ".sisyphus/", "project-recap.html"]
+
+[dependencies]
+regex = "1"
+rustc-hash = "2"
+smallvec = { version = "1.13", features = ["const_generics", "union"] }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[features]
+serde = ["dep:serde"]
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+serde_json = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[bench]]
+name = "drain3_bench"
+harness = false
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+debug = 1
