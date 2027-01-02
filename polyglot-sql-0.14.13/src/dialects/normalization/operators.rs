@@ -2117,12 +2117,21 @@ fn expression_integer_type(expression: &Expression, source: DialectType) -> Opti
             let right = expression_integer_type(&binary.right, source)?;
             Some(if left.0 >= right.0 { left } else { right })
         }
-        // For PostgreSQL, the annotations only come from binding derived
-        // columns in `resolve_postgres_division_columns`. The annotator does
-        // not follow PostgreSQL return types for other expressions (e.g. it
-        // keeps the first argument type for NULLIF and the argument type for
-        // SIGN), so trust it for columns only.
-        Expression::Column(_) => expression.inferred_type().and_then(canonical_integer_type),
+        // The generic annotator binds derived columns but can assign the
+        // argument type to SIGN or the first input type to NULLIF. Those
+        // types are not proof of an integer result in PostgreSQL. Keep the
+        // widths attached by the bottom-up division and bitwise rewrites.
+        Expression::Column(_) | Expression::IntDiv(_) => {
+            expression.inferred_type().and_then(canonical_integer_type)
+        }
+        Expression::Function(f)
+            if matches!(
+                f.name.as_str(),
+                "bitAnd" | "bitOr" | "bitXor" | "bitShiftLeft" | "bitShiftRight"
+            ) =>
+        {
+            f.inferred_type.as_ref().and_then(canonical_integer_type)
+        }
         _ if source == DialectType::PostgreSQL => None,
         _ => expression.inferred_type().and_then(canonical_integer_type),
     }
@@ -2137,6 +2146,69 @@ fn cast_integer_operand(expression: Expression, data_type: &DataType) -> Express
     } else {
         cast_expr(expression, data_type.clone())
     }
+}
+
+// PostgreSQL also uses these operators for bit strings, network addresses and
+// ranges. Only select ClickHouse's integer overloads for known integer operands.
+pub(super) fn postgres_bitwise_to_clickhouse(
+    expr: &Expression,
+    op: &BinaryOp,
+) -> Option<Expression> {
+    let (left_rank, left_type) = expression_integer_type(&op.left, DialectType::PostgreSQL)?;
+    let (right_rank, right_type) = expression_integer_type(&op.right, DialectType::PostgreSQL)?;
+    let function = |name: &str, args: Vec<Expression>, ty| {
+        let mut f = Function::new(name, args);
+        f.inferred_type = ty;
+        Expression::Function(Box::new(f))
+    };
+    let name = match expr {
+        Expression::BitwiseAnd(_) => "bitAnd",
+        Expression::BitwiseOr(_) => "bitOr",
+        Expression::BitwiseXor(_) => "bitXor",
+        Expression::BitwiseLeftShift(_) => "bitShiftLeft",
+        Expression::BitwiseRightShift(_) => "bitShiftRight",
+        _ => return None,
+    };
+    if matches!(
+        expr,
+        Expression::BitwiseLeftShift(_) | Expression::BitwiseRightShift(_)
+    ) {
+        // PostgreSQL promotes smallint to int before shifting, then narrows
+        // the result. On x86-64 and AArch64 only the low 5 or 6 count bits
+        // participate. An unsigned byte also avoids widening the left operand
+        // to the width of the shift count in ClickHouse.
+        let small = matches!(left_type, DataType::SmallInt { .. });
+        let width = if small {
+            DataType::Int {
+                length: None,
+                integer_spelling: true,
+            }
+        } else {
+            left_type.clone()
+        };
+        let mask = if matches!(width, DataType::BigInt { .. }) {
+            63
+        } else {
+            31
+        };
+        let count = function("toUInt8", vec![op.right.clone()], None);
+        let count = function("bitAnd", vec![count, Expression::number(mask)], None);
+        let value = cast_integer_operand(op.left.clone(), &width);
+        let shifted = function(name, vec![value, count], Some(width));
+        return Some(if small {
+            cast_expr(shifted, left_type)
+        } else {
+            shifted
+        });
+    }
+    let width = if left_rank >= right_rank {
+        left_type
+    } else {
+        right_type
+    };
+    let left = cast_integer_operand(op.left.clone(), &width);
+    let right = cast_integer_operand(op.right.clone(), &width);
+    Some(function(name, vec![left, right], Some(width)))
 }
 
 fn clickhouse_float_type(data_type: &DataType, source: DialectType) -> Option<DataType> {
@@ -2228,6 +2300,31 @@ fn normalize_clickhouse_float_operand(expression: Expression, source: DialectTyp
     }
 }
 
+// PostgreSQL defines the remainder by -1 as zero even for the minimum
+// signed integer. ClickHouse checks the quotient for overflow first. Give
+// it one wider dividend and retain the PostgreSQL result width and NULLs.
+pub(super) fn postgres_remainder_to_clickhouse(op: &BinaryOp) -> Option<Expression> {
+    if static_numeric_value(&op.right) != StaticNumericValue::Finite(-1.0) {
+        return None;
+    }
+    let (rank, ty) = expression_integer_type(&op.left, DialectType::PostgreSQL)?;
+    let (right_rank, right_ty) = expression_integer_type(&op.right, DialectType::PostgreSQL)?;
+    let wider = if rank.max(right_rank) == 3 {
+        "toInt128"
+    } else {
+        "toInt64"
+    };
+    let dividend = Expression::Function(Box::new(Function::new(wider, vec![op.left.clone()])));
+    let modulo = Expression::Function(Box::new(Function::new(
+        "modulo",
+        vec![dividend, op.right.clone()],
+    )));
+    Some(cast_expr(
+        modulo,
+        if right_rank > rank { right_ty } else { ty },
+    ))
+}
+
 fn normalize_source_division_to_clickhouse(
     mut division: BinaryOp,
     context: &NormalizationContext,
@@ -2250,9 +2347,20 @@ fn normalize_source_division_to_clickhouse(
             } else {
                 right_type.1
             };
+            let divisor = cast_integer_operand(division.right, &result_type);
+            // Constant folding can evaluate intDiv before ClickHouse selects
+            // a CASE arm. Defer a known zero divisor to execution so it still
+            // raises for a selected arm and leaves an unused arm alone.
+            let divisor = if context.source == DialectType::PostgreSQL
+                && static_numeric_value(&divisor) == StaticNumericValue::Zero
+            {
+                Expression::Function(Box::new(Function::new("materialize", vec![divisor])))
+            } else {
+                divisor
+            };
             return Ok(Expression::IntDiv(Box::new(BinaryFunc {
                 this: cast_integer_operand(division.left, &result_type),
-                expression: cast_integer_operand(division.right, &result_type),
+                expression: divisor,
                 original_name: None,
                 inferred_type: Some(result_type),
             })));
@@ -2470,4 +2578,56 @@ fn presto_regexp_replacement_to_duckdb(replacement: &str) -> Result<String> {
         }
     }
     Ok(converted)
+}
+
+/// PostgreSQL compares explicit ROW constructors field by field. Only rewrite
+/// predicates here: a tuple in a projection or a cast has different semantics.
+pub(super) fn normalize_postgres_row_predicate(expr: &mut Expression) {
+    fn is_row(f: &Function) -> bool {
+        !f.quoted && f.qualified_name.is_empty() && f.name.eq_ignore_ascii_case("ROW")
+    }
+
+    match expr {
+        Expression::Eq(op)
+        | Expression::Neq(op)
+        | Expression::Lt(op)
+        | Expression::Lte(op)
+        | Expression::Gt(op)
+        | Expression::Gte(op) => {
+            if let (Expression::Function(left), Expression::Function(right)) =
+                (&mut op.left, &mut op.right)
+            {
+                if is_row(left)
+                    && is_row(right)
+                    && !left.args.is_empty()
+                    && left.args.len() == right.args.len()
+                {
+                    left.name = "tuple".into();
+                    right.name = "tuple".into();
+                }
+            }
+        }
+        Expression::IsNull(test) => {
+            let Expression::Function(row) = &mut test.this else {
+                return;
+            };
+            if !is_row(row) {
+                return;
+            }
+            // A mixed row satisfies neither predicate. Negating a single
+            // whole-row IS NULL would incorrectly make IS NOT NULL true.
+            let check = if test.not { "isNotNull" } else { "isNull" };
+            let mut checks: Vec<_> = row
+                .args
+                .drain(..)
+                .map(|arg| Expression::Function(Box::new(Function::new(check, vec![arg]))))
+                .collect();
+            *expr = match checks.len() {
+                0 => Expression::true_(),
+                1 => checks.remove(0),
+                _ => Expression::Function(Box::new(Function::new("and", checks))),
+            };
+        }
+        _ => {}
+    }
 }

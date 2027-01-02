@@ -109,6 +109,9 @@ pub(super) fn normalize(
         {
             return Ok(e);
         }
+        if source == DialectType::PostgreSQL && target == DialectType::ClickHouse {
+            operators::normalize_postgres_row_predicate(&mut e);
+        }
         let e = if matches!(source, DialectType::Vertica) && !matches!(target, DialectType::Vertica)
         {
             vertica::normalize_from_vertica(e, target)?
@@ -1532,17 +1535,6 @@ pub(super) fn normalize(
             }
         }
 
-        // ClickHouse: INTERSECT ALL -> INTERSECT (ClickHouse doesn't support ALL on INTERSECT)
-        if matches!(target, DialectType::ClickHouse) {
-            if let Expression::Intersect(ref i) = e {
-                if i.all {
-                    let mut new_i = (**i).clone();
-                    new_i.all = false;
-                    return Ok(Expression::Intersect(Box::new(new_i)));
-                }
-            }
-        }
-
         // Integer division: a / b -> CAST(a AS DOUBLE) / b for dialects that need it
         // Only from Generic source, to prevent double-wrapping
         if matches!(source, DialectType::Generic) {
@@ -2538,6 +2530,16 @@ pub(super) fn normalize(
                         Action::None
                     }
                 }
+                Expression::Cast(c)
+                    if source == DialectType::PostgreSQL
+                        && target == DialectType::ClickHouse
+                        && matches!(c.to, DataType::Boolean) =>
+                {
+                    if let Some(value) = types::postgres_bool_literal(&c.this) {
+                        return Ok(Expression::Boolean(crate::expressions::BooleanLiteral { value }));
+                    }
+                    Action::None
+                }
                 // For BigQuery: CAST(x AS TIMESTAMP) -> CAST(x AS DATETIME)
                 // because BigQuery's TIMESTAMP is really TIMESTAMPTZ, and
                 // DATETIME is the timezone-unaware type
@@ -3030,6 +3032,14 @@ pub(super) fn normalize(
                 {
                     Action::Operators(operators::Action::SimilarToToTsqlLike)
                 }
+                Expression::Mod(op)
+                    if source == DialectType::PostgreSQL && target == DialectType::ClickHouse =>
+                {
+                    if let Some(expr) = operators::postgres_remainder_to_clickhouse(op) {
+                        return Ok(expr);
+                    }
+                    Action::None
+                }
                 Expression::Div(_)
                     if matches!(
                         source,
@@ -3176,6 +3186,9 @@ pub(super) fn normalize(
                 }
                 // ARRAY_REMOVE(arr, target) -> LIST_FILTER/arrayFilter/ARRAY subquery
                 Expression::ArrayRemove(_) => match target {
+                    // ClickHouse 25.11+ has a native ARRAY_REMOVE alias. Like PostgreSQL,
+                    // it compares NULLs as equal, which a filter using <> cannot do.
+                    DialectType::ClickHouse if matches!(source, DialectType::PostgreSQL | DialectType::ClickHouse) => Action::None,
                     DialectType::DuckDB | DialectType::ClickHouse | DialectType::BigQuery => {
                         Action::Collections(collections::Action::ArrayRemoveConvert)
                     }
@@ -3891,6 +3904,15 @@ pub(super) fn normalize(
                 {
                     // Handled inline below
                     Action::None // We'll handle it directly
+                }
+                Expression::BitwiseLeftShift(op) | Expression::BitwiseRightShift(op)
+                | Expression::BitwiseXor(op) | Expression::BitwiseAnd(op) | Expression::BitwiseOr(op)
+                    if source == DialectType::PostgreSQL && target == DialectType::ClickHouse =>
+                {
+                    if let Some(expr) = operators::postgres_bitwise_to_clickhouse(&e, op) {
+                        return Ok(expr);
+                    }
+                    Action::None
                 }
                 // Note: PostgreSQL ^ is now parsed as Power directly (not BitwiseXor).
                 // PostgreSQL # is parsed as BitwiseXor (which is correct).

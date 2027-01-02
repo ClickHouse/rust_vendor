@@ -26,6 +26,23 @@ fn assert_clickhouse_normalized_roundtrip(sql: &str) {
 }
 
 #[test]
+fn clickhouse_casts_postgres_array_elements() {
+    let output = polyglot_sql::transpile(
+        "SELECT ARRAY[1, NULL, 3]::text[], 1::int",
+        DialectType::PostgreSQL,
+        DialectType::ClickHouse,
+    )
+    .unwrap();
+    assert_eq!(
+        output[0],
+        "SELECT CAST([1, NULL, 3] AS Array(Nullable(String))), 1::Nullable(Int32)"
+    );
+
+    let native = "SELECT [1, 2]::Array(UInt32)";
+    assert_eq!(normalize_clickhouse(native), native);
+}
+
+#[test]
 fn clickhouse_query_parameter_names_can_be_keywords() {
     use polyglot_sql::{expressions::ParameterStyle, Expression};
 
@@ -157,6 +174,16 @@ fn clickhouse_apply_prefix_and_nested_matcher_roundtrip() {
 #[test]
 fn clickhouse_parses_array_literal_with_nested_subscript_and_cast() {
     assert_clickhouse_parse("SELECT [[1][1]]::Array(UInt32)");
+}
+
+#[test]
+fn clickhouse_keeps_null_safe_array_remove() {
+    // The old lambda discarded NULL elements and could shadow a column named _u.
+    let sql = "SELECT ARRAY_REMOVE(a, NULL), ARRAY_REMOVE(a, _u) FROM t";
+    for source in [DialectType::PostgreSQL, DialectType::ClickHouse] {
+        let output = polyglot_sql::transpile(sql, source, DialectType::ClickHouse).unwrap();
+        assert_eq!(output[0], sql);
+    }
 }
 
 #[test]
@@ -689,4 +716,25 @@ fn explain_table_override_preserves_all_clauses_and_output_format() {
     let output = normalize_clickhouse(sql);
     assert_eq!(output.matches("TTL").count(), 1, "{output}");
     assert_clickhouse_normalized_roundtrip(sql);
+}
+
+#[test]
+fn clickhouse_preserves_set_operation_multiplicity() {
+    // Bare operators use the server's intersect_default_mode and except_default_mode.
+    for op in ["INTERSECT", "EXCEPT"] {
+        for (input, expected) in [
+            (" ALL", " ALL"),
+            ("", " DISTINCT"),
+            (" DISTINCT", " DISTINCT"),
+        ] {
+            let sql = format!("SELECT x FROM a {op}{input} SELECT x FROM b");
+            let output =
+                polyglot_sql::transpile(&sql, DialectType::PostgreSQL, DialectType::ClickHouse)
+                    .unwrap();
+            assert_eq!(
+                output[0],
+                format!("SELECT x FROM a {op}{expected} SELECT x FROM b")
+            );
+        }
+    }
 }

@@ -289,12 +289,36 @@ name = "oracle_flashback"
 path = "tests/oracle_flashback.rs"
 
 [[test]]
+name = "postgres_arithmetic_clickhouse"
+path = "tests/postgres_arithmetic_clickhouse.rs"
+
+[[test]]
+name = "postgres_bitwise_clickhouse"
+path = "tests/postgres_bitwise_clickhouse.rs"
+
+[[test]]
+name = "postgres_bytea_clickhouse"
+path = "tests/postgres_bytea_clickhouse.rs"
+
+[[test]]
 name = "postgres_division_clickhouse"
 path = "tests/postgres_division_clickhouse.rs"
 
 [[test]]
+name = "postgres_escape_clickhouse"
+path = "tests/postgres_escape_clickhouse.rs"
+
+[[test]]
 name = "postgres_explain_options"
 path = "tests/postgres_explain_options.rs"
+
+[[test]]
+name = "postgres_json_clickhouse"
+path = "tests/postgres_json_clickhouse.rs"
+
+[[test]]
+name = "postgres_literals_clickhouse"
+path = "tests/postgres_literals_clickhouse.rs"
 
 [[test]]
 name = "postgres_recursive_cte"
@@ -305,8 +329,20 @@ name = "postgres_regexp_clickhouse"
 path = "tests/postgres_regexp_clickhouse.rs"
 
 [[test]]
+name = "postgres_row_clickhouse"
+path = "tests/postgres_row_clickhouse.rs"
+
+[[test]]
 name = "postgres_sqlite_regression"
 path = "tests/postgres_sqlite_regression.rs"
+
+[[test]]
+name = "postgres_text_clickhouse"
+path = "tests/postgres_text_clickhouse.rs"
+
+[[test]]
+name = "postgres_units_clickhouse"
+path = "tests/postgres_units_clickhouse.rs"
 
 [[test]]
 name = "query_analysis"

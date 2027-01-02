@@ -1,3 +1,5 @@
+mod postgres_clickhouse;
+
 use super::{normalize, operators, temporal, types, NormalizationContext, RewriteOutcome};
 use crate::dialects::{
     duckdb_to_bigquery_format, duckdb_to_presto_format, is_default_presto_date_format,
@@ -3512,11 +3514,32 @@ pub(super) fn rewrite(
                         "REGEXP_LIKE" if f.args.len() >= 2 => {
                             let str_expr = f.args[0].clone();
                             let pattern = f.args[1].clone();
-                            let flags = if f.args.len() >= 3 {
-                                Some(f.args[2].clone())
-                            } else {
-                                None
-                            };
+                            let mut flags = f.args.get(2).cloned();
+                            // ClickHouse's REGEXP_LIKE alias takes two arguments. Handle
+                            // PostgreSQL predicate flags here, before REGEXP_MATCHES
+                            // (a set-returning function) shares the RegexpLike node.
+                            if source == DialectType::PostgreSQL
+                                && target == DialectType::ClickHouse
+                            {
+                                if let Some(Expression::Literal(lit)) = &flags {
+                                    if let Literal::String(flag) = lit.as_ref() {
+                                        match flag.as_str() {
+                                            "i" => {
+                                                return Ok(Expression::RegexpILike(Box::new(
+                                                    RegexpILike {
+                                                        this: Box::new(str_expr),
+                                                        expression: Box::new(pattern),
+                                                        flag: None,
+                                                    },
+                                                )))
+                                            }
+                                            // Both engines let a dot match a newline by default.
+                                            "" | "c" | "s" => flags = None,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
                             match target {
                                 DialectType::ClickHouse
                                     if matches!(source, DialectType::Snowflake) =>
@@ -17281,6 +17304,8 @@ pub(super) fn expr_to_string(expr: &Expression) -> String {
     }
 }
 
+mod postgres_units;
+
 pub(super) fn normalize_source_functions(
     e: &Expression,
     context: &NormalizationContext,
@@ -17297,6 +17322,11 @@ pub(super) fn normalize_source_functions(
             ));
         }
     }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(rewritten) = postgres_units::rewrite(e) {
+            return Ok(Some(rewritten));
+        }
+    }
     if context.source == DialectType::PostgreSQL
         && matches!(
             context.target,
@@ -17308,6 +17338,11 @@ pub(super) fn normalize_source_functions(
             "WITH ORDINALITY is one-based; POSEXPLODE positions require an explicit offset",
             "target dialect",
         ));
+    }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(result) = postgres_clickhouse::rewrite(e) {
+            return Ok(Some(result));
+        }
     }
     if context.source == DialectType::Teradata && context.target == DialectType::Snowflake {
         if let Expression::Table(t) = e {
@@ -17335,6 +17370,11 @@ pub(super) fn normalize_source_functions(
                 }
                 return Ok(Some(Expression::Table(t)));
             }
+        }
+    }
+    if context.source == DialectType::PostgreSQL && context.target == DialectType::ClickHouse {
+        if let Some(rewritten) = types::postgres_bytea::rewrite(e) {
+            return Ok(Some(rewritten));
         }
     }
     if context.source == DialectType::DuckDB && context.target == DialectType::PostgreSQL {
