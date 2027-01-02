@@ -257,6 +257,10 @@ name = "fixture_update_regression"
 path = "tests/fixture_update_regression.rs"
 
 [[test]]
+name = "from_subquery_set_operation"
+path = "tests/from_subquery_set_operation.rs"
+
+[[test]]
 name = "from_values_query_modifiers"
 path = "tests/from_values_query_modifiers.rs"
 
@@ -293,16 +297,32 @@ name = "postgres_arithmetic_clickhouse"
 path = "tests/postgres_arithmetic_clickhouse.rs"
 
 [[test]]
+name = "postgres_arrays_clickhouse"
+path = "tests/postgres_arrays_clickhouse.rs"
+
+[[test]]
 name = "postgres_bitwise_clickhouse"
 path = "tests/postgres_bitwise_clickhouse.rs"
+
+[[test]]
+name = "postgres_bpchar_clickhouse"
+path = "tests/postgres_bpchar_clickhouse.rs"
 
 [[test]]
 name = "postgres_bytea_clickhouse"
 path = "tests/postgres_bytea_clickhouse.rs"
 
 [[test]]
+name = "postgres_dates_clickhouse"
+path = "tests/postgres_dates_clickhouse.rs"
+
+[[test]]
 name = "postgres_division_clickhouse"
 path = "tests/postgres_division_clickhouse.rs"
+
+[[test]]
+name = "postgres_documents_clickhouse"
+path = "tests/postgres_documents_clickhouse.rs"
 
 [[test]]
 name = "postgres_escape_clickhouse"
@@ -321,6 +341,10 @@ name = "postgres_literals_clickhouse"
 path = "tests/postgres_literals_clickhouse.rs"
 
 [[test]]
+name = "postgres_numeric_clickhouse"
+path = "tests/postgres_numeric_clickhouse.rs"
+
+[[test]]
 name = "postgres_recursive_cte"
 path = "tests/postgres_recursive_cte.rs"
 
@@ -335,6 +359,10 @@ path = "tests/postgres_row_clickhouse.rs"
 [[test]]
 name = "postgres_sqlite_regression"
 path = "tests/postgres_sqlite_regression.rs"
+
+[[test]]
+name = "postgres_strings_clickhouse"
+path = "tests/postgres_strings_clickhouse.rs"
 
 [[test]]
 name = "postgres_text_clickhouse"

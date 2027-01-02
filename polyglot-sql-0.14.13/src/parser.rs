@@ -4791,8 +4791,12 @@ impl Parser {
                         inferred_type: None,
                     }))
                 } else {
-                    // LATERAL (table_function()) - parenthesized non-subquery
-                    let table_expr = self.parse_table_expression()?;
+                    // LATERAL (table_function()) - parenthesized non-subquery,
+                    // or LATERAL ((SELECT ...) UNION ...)
+                    let mut table_expr = self.parse_table_expression()?;
+                    if matches!(table_expr, Expression::Subquery(_) | Expression::Paren(_)) {
+                        table_expr = self.parse_set_operation(table_expr)?;
+                    }
                     self.expect(TokenType::RParen)?;
                     Expression::Subquery(Box::new(Subquery {
                         this: table_expr,
@@ -5018,36 +5022,10 @@ impl Parser {
                 };
                 self.expect(TokenType::RParen)?;
                 let trailing = self.previous_trailing_comments().to_vec();
-                // Check for set operations after parenthesized query
-                // If there's a set operation, wrap query in Subquery first to preserve parens
-                // e.g., (SELECT 1) UNION (SELECT 2) - the left operand needs Subquery wrapper
-                let result = if self.check(TokenType::Union)
-                    || self.check(TokenType::Intersect)
-                    || self.check(TokenType::Except)
-                {
-                    let left = Expression::Subquery(Box::new(Subquery {
-                        this: query,
-                        alias: None,
-                        column_aliases: Vec::new(),
-                        alias_explicit_as: false,
-                        alias_keyword: None,
-                        order_by: None,
-                        limit: None,
-                        offset: None,
-                        lateral: false,
-                        modifiers_inside: false,
-                        trailing_comments: Vec::new(),
-                        distribute_by: None,
-                        sort_by: None,
-                        cluster_by: None,
-                        inferred_type: None,
-                    }));
-                    self.parse_set_operation(left)?
-                } else {
-                    query
-                };
+                // A set operation after the closing `)` is left to the caller: it combines the
+                // enclosing query, or the contents of the enclosing parentheses.
                 Expression::Subquery(Box::new(Subquery {
-                    this: result,
+                    this: query,
                     alias: None,
                     column_aliases: Vec::new(),
                     alias_explicit_as: false,
@@ -5232,8 +5210,9 @@ impl Parser {
                 // Wrap result in Paren to preserve the outer parentheses when needed
                 // Cases:
                 // - ((SELECT 1)) -> Paren(Subquery(Select)) - inner was subquery of SELECT, wrap in Paren
-                // - ((SELECT 1) UNION (SELECT 2)) -> Subquery(Union) - recursive call handled set op, don't add Paren
-                // - A set operation parsed at this level needs its own derived-table scope.
+                // - ((SELECT 1) UNION (SELECT 2)) -> the set operation is parsed at this level
+                //   (had_set_operation) and needs its own derived-table scope.
+                // - (((SELECT 1) UNION SELECT 2)) -> Subquery(Union) from the recursive call, don't add Paren
                 // - (((SELECT 1) UNION SELECT 2) ORDER BY x) -> Subquery with modifiers_inside=true
                 let had_modifiers = matches!(&result, Expression::Subquery(s) if s.order_by.is_some() || s.limit.is_some() || s.offset.is_some());
                 let result_is_subquery_of_set_op = matches!(&result, Expression::Subquery(s) if matches!(&s.this, Expression::Union(_) | Expression::Intersect(_) | Expression::Except(_)));
@@ -12467,8 +12446,25 @@ impl Parser {
         Ok((by_name, strict, corresponding, on_columns))
     }
 
-    /// Parse ORDER BY, LIMIT, OFFSET modifiers for set operations
+    /// Parse DISTRIBUTE BY, CLUSTER BY, SORT BY, ORDER BY, LIMIT, OFFSET modifiers for set operations
     fn parse_set_operation_modifiers(&mut self, expr: &mut Expression) -> Result<()> {
+        // Parse DISTRIBUTE BY, CLUSTER BY and SORT BY (Hive/Spark)
+        let distribute_by = if self.match_keywords(&[TokenType::Distribute, TokenType::By]) {
+            Some(self.parse_distribute_by()?)
+        } else {
+            None
+        };
+        let cluster_by = if self.match_keywords(&[TokenType::Cluster, TokenType::By]) {
+            Some(self.parse_cluster_by()?)
+        } else {
+            None
+        };
+        let sort_by = if self.match_keywords(&[TokenType::Sort, TokenType::By]) {
+            Some(self.parse_sort_by()?)
+        } else {
+            None
+        };
+
         // Parse ORDER BY
         let order_by = if self.match_token(TokenType::Order) {
             self.expect(TokenType::By)?;
@@ -12499,6 +12495,9 @@ impl Parser {
         // Apply modifiers to the outermost set operation
         match expr {
             Expression::Union(ref mut union) => {
+                union.distribute_by = distribute_by;
+                union.cluster_by = cluster_by;
+                union.sort_by = sort_by;
                 if order_by.is_some() {
                     union.order_by = order_by;
                 }
@@ -12510,6 +12509,9 @@ impl Parser {
                 }
             }
             Expression::Intersect(ref mut intersect) => {
+                intersect.distribute_by = distribute_by;
+                intersect.cluster_by = cluster_by;
+                intersect.sort_by = sort_by;
                 if order_by.is_some() {
                     intersect.order_by = order_by;
                 }
@@ -12521,6 +12523,9 @@ impl Parser {
                 }
             }
             Expression::Except(ref mut except) => {
+                except.distribute_by = distribute_by;
+                except.cluster_by = cluster_by;
+                except.sort_by = sort_by;
                 if order_by.is_some() {
                     except.order_by = order_by;
                 }
@@ -44089,6 +44094,28 @@ impl Parser {
     /// Parse a JSON path operand - just the immediate literal/identifier without any subscript processing
     /// This is used for JSON arrow operators (->, ->>) to get proper left-to-right associativity
     fn parse_json_path_operand(&mut self) -> Result<Expression> {
+        // PostgreSQL ARRAY[...] is a single path operand, not a column called
+        // ARRAY followed by a subscript. A cast on it or NULL binds before
+        // the arrow. Leave the next arrow for the enclosing left-to-right loop.
+        if self.config.dialect == Some(crate::dialects::DialectType::PostgreSQL)
+            && (self.check(TokenType::Null)
+                || (self.check_text_seq(&["ARRAY"]) && self.check_next(TokenType::LBracket)))
+        {
+            let mut path = self.parse_primary()?;
+            if self.match_token(TokenType::DColon) {
+                path = Expression::Cast(Box::new(Cast {
+                    this: path,
+                    to: self.parse_data_type_for_cast()?,
+                    trailing_comments: Vec::new(),
+                    double_colon_syntax: true,
+                    format: None,
+                    default: None,
+                    inferred_type: None,
+                }));
+            }
+            return Ok(path);
+        }
+
         // Negative number literal (e.g., -1)
         if self.check(TokenType::Dash) {
             let dash_pos = self.current;
@@ -47047,7 +47074,10 @@ impl Parser {
                 Ok(DataType::Decimal { precision, scale })
             }
             "BOOLEAN" | "BOOL" => Ok(DataType::Boolean),
-            "CHAR" | "CHARACTER" | "NCHAR" => {
+            "CHAR" | "CHARACTER" | "NCHAR" | "BPCHAR"
+                if name != "BPCHAR"
+                    || self.config.dialect == Some(crate::DialectType::PostgreSQL) =>
+            {
                 let is_nchar = name == "NCHAR";
                 // SQL standard: CHARACTER LARGE OBJECT → CLOB/TEXT
                 if self.match_identifier("LARGE") && self.match_identifier("OBJECT") {
@@ -47106,6 +47136,11 @@ impl Parser {
                             "NCHAR".to_string()
                         };
                         return Ok(DataType::Custom { name });
+                    }
+                    if name == "BPCHAR" && length.is_none() {
+                        return Ok(DataType::Custom {
+                            name: "BPCHAR".into(),
+                        });
                     }
                     Ok(DataType::Char { length })
                 }
@@ -48266,6 +48301,14 @@ impl Parser {
                             "NCHAR".to_string()
                         };
                         DataType::Custom { name }
+                    } else if length.is_none()
+                        && name == "BPCHAR"
+                        && self.config.dialect == Some(crate::DialectType::PostgreSQL)
+                    {
+                        // Unlike unsized CHAR, BPCHAR has no implicit width.
+                        DataType::Custom {
+                            name: "BPCHAR".into(),
+                        }
                     } else {
                         DataType::Char { length }
                     }
